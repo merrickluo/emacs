@@ -39,7 +39,9 @@ enum gpui_event_kind
   GPUI_EVENT_MOUSE_EXIT = 7,
   GPUI_EVENT_SCROLL = 8,
   GPUI_EVENT_TOUCH_END = 9,
-  GPUI_EVENT_SCALE_CHANGED = 10
+  GPUI_EVENT_SCALE_CHANGED = 10,
+  GPUI_EVENT_PREEDIT = 11,
+  GPUI_EVENT_TEXT_COMMIT = 12
 };
 
 enum gpui_cursor_style
@@ -209,6 +211,19 @@ extern uint64_t gpui_rust_image_upload (uint32_t width, uint32_t height,
                                         const uint8_t *bgra_pixels,
                                         size_t byte_len);
 extern void gpui_rust_image_release (uint64_t image_id);
+
+extern size_t gpui_rust_take_event_text (uint32_t text_id,
+                                         uint8_t *out_buf,
+                                         size_t cap);
+extern void gpui_rust_set_ime_cursor_rect (uint64_t window_id,
+                                           int32_t x, int32_t y,
+                                           int32_t width, int32_t height);
+extern bool gpui_rust_clipboard_set (bool primary,
+                                     const uint8_t *utf8_data,
+                                     size_t len);
+extern ptrdiff_t gpui_rust_clipboard_get (bool primary,
+                                          uint8_t *out_buf,
+                                          size_t cap);
 
 #ifdef __cplusplus
 }

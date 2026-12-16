@@ -3,19 +3,20 @@ mod scene;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
+use std::ops::Range;
 use std::os::fd::RawFd;
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, CursorStyle, DisplayId, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription,
-    TextSystem, TitlebarOptions, TouchPhase, Window, WindowBounds, WindowHandle, WindowOptions,
-    canvas, div, px, rgb, size,
+    App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, DisplayId,
+    ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, ParentElement, Pixels, Point, QuitMode, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Styled, Subscription, TextSystem, TitlebarOptions, TouchPhase, UTF16Selection,
+    Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, point, px, rgb, size,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
@@ -36,6 +37,8 @@ pub const GPUI_EVENT_MOUSE_EXIT: u32 = 7;
 pub const GPUI_EVENT_SCROLL: u32 = 8;
 pub const GPUI_EVENT_TOUCH_END: u32 = 9;
 pub const GPUI_EVENT_SCALE_CHANGED: u32 = 10;
+pub const GPUI_EVENT_PREEDIT: u32 = 11;
+pub const GPUI_EVENT_TEXT_COMMIT: u32 = 12;
 
 pub const GPUI_CURSOR_DEFAULT: u32 = 0;
 pub const GPUI_CURSOR_TEXT: u32 = 1;
@@ -158,6 +161,21 @@ enum GpuiCommand {
     DropImage {
         image: Arc<RenderImage>,
     },
+    SetImeCursorRect {
+        window_id: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    ClipboardWrite {
+        primary: bool,
+        text: Option<String>,
+    },
+    ClipboardRead {
+        primary: bool,
+        reply: Arc<(Mutex<Option<Option<String>>>, Condvar)>,
+    },
     Shutdown,
 }
 
@@ -170,11 +188,15 @@ struct RuntimeState {
     exited: (Mutex<bool>, Condvar),
     next_window_id: AtomicU64,
     next_image_id: AtomicU64,
+    next_text_id: AtomicU32,
     screen_width: AtomicI32,
     screen_height: AtomicI32,
     window_scales: Mutex<HashMap<u64, f64>>,
     monitors: Mutex<Vec<CachedMonitor>>,
     images: Mutex<HashMap<u64, Arc<RenderImage>>>,
+    event_texts: Mutex<HashMap<u32, String>>,
+    clipboard_cache: Mutex<Option<String>>,
+    primary_cache: Mutex<Option<String>>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
     fonts: Mutex<FontRegistry>,
@@ -202,11 +224,15 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         exited: (Mutex::new(false), Condvar::new()),
         next_window_id: AtomicU64::new(1),
         next_image_id: AtomicU64::new(1),
+        next_text_id: AtomicU32::new(1),
         screen_width: AtomicI32::new(1920),
         screen_height: AtomicI32::new(1080),
         window_scales: Mutex::new(HashMap::new()),
         monitors: Mutex::new(Vec::new()),
         images: Mutex::new(HashMap::new()),
+        event_texts: Mutex::new(HashMap::new()),
+        clipboard_cache: Mutex::new(None),
+        primary_cache: Mutex::new(None),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
         fonts: Mutex::new(FontRegistry::new()),
@@ -386,14 +412,174 @@ fn update_window_scale(window_id: u64, window: &Window, cx: &App) {
     }
 }
 
+fn store_event_text(text: String) -> u32 {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let mut id = rt.next_text_id.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        id = rt.next_text_id.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Ok(mut map) = rt.event_texts.lock() {
+        map.insert(id, text);
+        id
+    } else {
+        0
+    }
+}
+
+fn utf16_range_to_byte_range(s: &str, range: Range<usize>) -> Range<usize> {
+    let mut start_byte = if range.start == 0 { 0 } else { s.len() };
+    let mut end_byte = s.len();
+    let mut utf16_idx = 0usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if utf16_idx >= range.start && start_byte == s.len() {
+            start_byte = byte_idx;
+        }
+        if utf16_idx >= range.end {
+            end_byte = byte_idx;
+            break;
+        }
+        utf16_idx += ch.len_utf16();
+    }
+    start_byte..end_byte.max(start_byte)
+}
+
 struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
     cursor_style: CursorStyle,
     last_scale_factor: f32,
+    marked_text: String,
+    ime_cursor_rect: Bounds<Pixels>,
     focus_handle: FocusHandle,
     scene: WindowScene,
     _subscriptions: Vec<Subscription>,
+}
+
+impl EntityInputHandler for EmacsWindowView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let utf16_len = self.marked_text.encode_utf16().count();
+        let clamped = range.start.min(utf16_len)..range.end.min(utf16_len);
+        *adjusted_range = Some(clamped.clone());
+        let br = utf16_range_to_byte_range(&self.marked_text, clamped);
+        Some(self.marked_text[br].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked_text.encode_utf16().count();
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        (!self.marked_text.is_empty()).then(|| 0..self.marked_text.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            push_event(GpuiEvent {
+                kind: GPUI_EVENT_PREEDIT,
+                code: 0,
+                window_id: self.window_id,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if !self.marked_text.is_empty() {
+            self.marked_text.clear();
+            push_event(GpuiEvent {
+                kind: GPUI_EVENT_PREEDIT,
+                code: 0,
+                window_id: self.window_id,
+                ..Default::default()
+            });
+        }
+        if !text.is_empty() {
+            let text_id = store_event_text(text.to_string());
+            if text_id != 0 {
+                push_event(GpuiEvent {
+                    kind: GPUI_EVENT_TEXT_COMMIT,
+                    code: text_id,
+                    window_id: self.window_id,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.marked_text = new_text.to_string();
+        let code = if new_text.is_empty() {
+            0
+        } else {
+            store_event_text(self.marked_text.clone())
+        };
+        push_event(GpuiEvent {
+            kind: GPUI_EVENT_PREEDIT,
+            code,
+            window_id: self.window_id,
+            ..Default::default()
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            point(
+                element_bounds.origin.x + self.ime_cursor_rect.origin.x,
+                element_bounds.origin.y + self.ime_cursor_rect.origin.y,
+            ),
+            self.ime_cursor_rect.size,
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.marked_text.encode_utf16().count())
+    }
 }
 
 fn push_mouse_button_event(
@@ -432,6 +618,9 @@ impl Render for EmacsWindowView {
             });
         }
 
+        let input_focus = self.focus_handle.clone();
+        let entity = cx.entity().clone();
+
         let mut root = div()
             .id(("emacs-gpui-frame", window_id))
             .track_focus(&self.focus_handle)
@@ -441,7 +630,12 @@ impl Render for EmacsWindowView {
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |_bounds, (), window, _cx| {
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
                         paint_scene(&ops, window);
                     },
                 )
@@ -567,9 +761,14 @@ fn named_keysym(name: &str) -> Option<u32> {
     match name {
         "backspace" => Some(0xff08),
         "tab" => Some(0xff09),
+        "backtab" => Some(0xfe20),
         "enter" | "return" => Some(0xff0d),
+        "pause" => Some(0xff13),
+        "scrolllock" => Some(0xff14),
         "escape" => Some(0xff1b),
+        "print" => Some(0xff61),
         "insert" => Some(0xff63),
+        "menu" => Some(0xff67),
         "delete" => Some(0xffff),
         "home" => Some(0xff50),
         "left" => Some(0xff51),
@@ -591,6 +790,14 @@ fn named_keysym(name: &str) -> Option<u32> {
         "f10" => Some(0xffc7),
         "f11" => Some(0xffc8),
         "f12" => Some(0xffc9),
+        "f13" => Some(0xffca),
+        "f14" => Some(0xffcb),
+        "f15" => Some(0xffcc),
+        "f16" => Some(0xffcd),
+        "f17" => Some(0xffce),
+        "f18" => Some(0xffcf),
+        "f19" => Some(0xffd0),
+        "f20" => Some(0xffd1),
         _ => None,
     }
 }
@@ -748,6 +955,11 @@ async fn handle_commands(
                                     bg_rgb,
                                     cursor_style: CursorStyle::Arrow,
                                     last_scale_factor: initial_sf,
+                                    marked_text: String::new(),
+                                    ime_cursor_rect: Bounds::new(
+                                        point(px(0.0), px(0.0)),
+                                        size(px(8.0), px(18.0)),
+                                    ),
                                     focus_handle,
                                     scene: WindowScene::default(),
                                     _subscriptions: vec![bounds_sub, active_sub],
@@ -852,6 +1064,81 @@ async fn handle_commands(
                 let _ = cx.update(|cx| {
                     cx.drop_image(image, None);
                 });
+            }
+            GpuiCommand::SetImeCursorRect {
+                window_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let rect = Bounds::new(
+                        point(px(x as f32), px(y as f32)),
+                        size(px(width.max(1) as f32), px(height.max(1) as f32)),
+                    );
+                    let _ = handle.update(cx, |view, _, _| {
+                        view.ime_cursor_rect = rect;
+                    });
+                }
+            }
+            GpuiCommand::ClipboardWrite { primary, text } => {
+                if let Some(rt) = runtime() {
+                    let cache = if primary {
+                        &rt.primary_cache
+                    } else {
+                        &rt.clipboard_cache
+                    };
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = text.clone();
+                    }
+                }
+                if let Some(s) = text {
+                    let _ = cx.update(|cx| {
+                        let item = ClipboardItem::new_string(s);
+                        if primary {
+                            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                            cx.write_to_primary(item);
+                            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                            let _ = item;
+                        } else {
+                            cx.write_to_clipboard(item);
+                        }
+                    });
+                }
+            }
+            GpuiCommand::ClipboardRead { primary, reply } => {
+                let from_gpui = cx.update(|cx| {
+                    let item = if primary {
+                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                        {
+                            cx.read_from_primary()
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                        {
+                            None
+                        }
+                    } else {
+                        cx.read_from_clipboard()
+                    };
+                    item.and_then(|i| i.text())
+                });
+
+                let resolved = from_gpui.or_else(|| {
+                    let rt = runtime()?;
+                    let cache = if primary {
+                        &rt.primary_cache
+                    } else {
+                        &rt.clipboard_cache
+                    };
+                    cache.lock().ok().and_then(|guard| guard.clone())
+                });
+
+                let (lock, cvar) = &*reply;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = Some(resolved);
+                    cvar.notify_all();
+                }
             }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
@@ -1496,6 +1783,156 @@ pub extern "C" fn gpui_rust_image_release(image_id: u64) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_take_event_text(
+    text_id: u32,
+    out_buf: *mut u8,
+    cap: usize,
+) -> usize {
+    if text_id == 0 {
+        return 0;
+    }
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let Ok(mut map) = rt.event_texts.lock() else {
+        return 0;
+    };
+    if out_buf.is_null() || cap == 0 {
+        return map.get(&text_id).map_or(0, |s| s.len());
+    }
+    let Some(text) = map.remove(&text_id) else {
+        return 0;
+    };
+    let bytes = text.as_bytes();
+    let copy_len = bytes.len().min(cap);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, copy_len);
+    }
+    copy_len
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_ime_cursor_rect(
+    window_id: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    if window_id == 0 {
+        return;
+    }
+    if let Some(rt) = runtime() {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetImeCursorRect {
+            window_id,
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_clipboard_set(
+    primary: bool,
+    utf8_data: *const u8,
+    len: usize,
+) -> bool {
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let text = if utf8_data.is_null() {
+        None
+    } else if len == 0 {
+        Some(String::new())
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(utf8_data, len) };
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    };
+    let cache = if primary {
+        &rt.primary_cache
+    } else {
+        &rt.clipboard_cache
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = text.clone();
+    }
+    let _ = rt
+        .cmd_tx
+        .send_blocking(GpuiCommand::ClipboardWrite { primary, text });
+    true
+}
+
+fn cached_clipboard_text(rt: &RuntimeState, primary: bool) -> Option<String> {
+    let cache = if primary {
+        &rt.primary_cache
+    } else {
+        &rt.clipboard_cache
+    };
+    cache.lock().ok().and_then(|g| g.clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_clipboard_get(
+    primary: bool,
+    out_buf: *mut u8,
+    cap: usize,
+) -> isize {
+    let Some(rt) = runtime() else {
+        return -1;
+    };
+    let reply = Arc::new((Mutex::new(None), Condvar::new()));
+    let _ = rt.cmd_tx.send_blocking(GpuiCommand::ClipboardRead {
+        primary,
+        reply: reply.clone(),
+    });
+
+    let mut result: Option<String> = None;
+    let (lock, cvar) = &*reply;
+    if let Ok(mut guard) = lock.lock() {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        loop {
+            if let Some(opt) = guard.take() {
+                result = opt;
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match cvar.wait_timeout(guard, remaining) {
+                Ok((next, timeout)) => {
+                    guard = next;
+                    if let Some(opt) = guard.take() {
+                        result = opt;
+                        break;
+                    }
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if result.is_none() {
+        result = cached_clipboard_text(rt, primary);
+    }
+
+    let Some(text) = result else {
+        return -1;
+    };
+    let bytes = text.as_bytes();
+    if !out_buf.is_null() && cap > 0 {
+        let copy_len = bytes.len().min(cap);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, copy_len);
+        }
+    }
+    bytes.len() as isize
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::Modifiers;
@@ -1634,5 +2071,34 @@ mod tests {
         assert!(build_render_image(2, 2, vec![0; 8]).is_none());
         let img = build_render_image(2, 2, vec![255; 16]).expect("valid 2x2 image");
         assert_eq!(img.frame_count(), 1);
+    }
+
+    #[test]
+    fn stores_and_takes_event_text_and_extended_keysyms() {
+        let _ = init_runtime();
+        let id = store_event_text("Hello 世界".to_string());
+        assert_ne!(id, 0);
+        let needed = gpui_rust_take_event_text(id, std::ptr::null_mut(), 0);
+        assert_eq!(needed, "Hello 世界".len());
+        let mut buf = vec![0u8; needed];
+        let copied = gpui_rust_take_event_text(id, buf.as_mut_ptr(), buf.len());
+        assert_eq!(copied, needed);
+        assert_eq!(std::str::from_utf8(&buf).unwrap(), "Hello 世界");
+        assert_eq!(gpui_rust_take_event_text(id, std::ptr::null_mut(), 0), 0);
+
+        assert_eq!(
+            translate_keystroke(&ks("backtab", None, Modifiers::default())),
+            Some((0xfe20, 0, 1))
+        );
+        assert_eq!(
+            translate_keystroke(&ks("menu", None, Modifiers::default())),
+            Some((0xff67, 0, 1))
+        );
+        assert_eq!(
+            translate_keystroke(&ks("f13", None, Modifiers::default())),
+            Some((0xffca, 0, 1))
+        );
+
+        assert_eq!(utf16_range_to_byte_range("a😀b", 1..3), 1..5);
     }
 }
