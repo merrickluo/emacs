@@ -41,7 +41,9 @@ enum gpui_event_kind
   GPUI_EVENT_TOUCH_END = 9,
   GPUI_EVENT_SCALE_CHANGED = 10,
   GPUI_EVENT_PREEDIT = 11,
-  GPUI_EVENT_TEXT_COMMIT = 12
+  GPUI_EVENT_TEXT_COMMIT = 12,
+  GPUI_EVENT_APPEARANCE = 14,
+  GPUI_EVENT_DROP_FILES = 15
 };
 
 enum gpui_cursor_style
@@ -216,6 +218,7 @@ extern void gpui_rust_focus_window (uint64_t window_id);
 extern void gpui_rust_set_window_cursor (uint64_t window_id,
                                          uint32_t cursor_style);
 extern double gpui_rust_get_window_scale_factor (uint64_t window_id);
+extern bool gpui_rust_is_dark_appearance (void);
 extern size_t gpui_rust_get_monitors (struct gpui_monitor_info *out_monitors,
                                       size_t max_count);
 extern bool gpui_rust_poll_event (struct gpui_event *out_event);

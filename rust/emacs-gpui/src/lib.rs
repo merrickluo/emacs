@@ -6,18 +6,20 @@ use std::ffi::CStr;
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, AsyncApp, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle,
-    DisplayId, Edges, ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, ParentElement, Pixels, Point, QuitMode, Render,
-    RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription, TextSystem, TitlebarOptions,
-    TouchPhase, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
-    WindowOptions, canvas, div, fill, point, px, quad, rgb, size, transparent_black,
+    DisplayId, Edges, ElementInputHandler, EntityInputHandler, ExternalPaths, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
+    Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription,
+    TextSystem, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div, fill,
+    point, px, quad, rgb, size, transparent_black,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
@@ -40,6 +42,8 @@ pub const GPUI_EVENT_TOUCH_END: u32 = 9;
 pub const GPUI_EVENT_SCALE_CHANGED: u32 = 10;
 pub const GPUI_EVENT_PREEDIT: u32 = 11;
 pub const GPUI_EVENT_TEXT_COMMIT: u32 = 12;
+pub const GPUI_EVENT_APPEARANCE: u32 = 14;
+pub const GPUI_EVENT_DROP_FILES: u32 = 15;
 
 pub const GPUI_CURSOR_DEFAULT: u32 = 0;
 pub const GPUI_CURSOR_TEXT: u32 = 1;
@@ -275,6 +279,7 @@ struct RuntimeState {
     next_text_id: AtomicU32,
     screen_width: AtomicI32,
     screen_height: AtomicI32,
+    is_dark: AtomicBool,
     window_scales: Mutex<HashMap<u64, f64>>,
     monitors: Mutex<Vec<CachedMonitor>>,
     images: Mutex<HashMap<u64, Arc<RenderImage>>>,
@@ -311,6 +316,7 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         next_text_id: AtomicU32::new(1),
         screen_width: AtomicI32::new(1920),
         screen_height: AtomicI32::new(1080),
+        is_dark: AtomicBool::new(false),
         window_scales: Mutex::new(HashMap::new()),
         monitors: Mutex::new(Vec::new()),
         images: Mutex::new(HashMap::new()),
@@ -598,12 +604,33 @@ impl TopLevelSizeState {
     }
 }
 
+fn appearance_is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+fn encode_drop_paths(paths: &[PathBuf]) -> Option<String> {
+    let joined: Vec<&str> = paths
+        .iter()
+        .filter_map(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join("\0"))
+    }
+}
+
 struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
     cursor_style: CursorStyle,
     hovered_child_cursor: Option<CursorStyle>,
     last_scale_factor: f32,
+    last_dark: Option<bool>,
     no_accept_focus: bool,
     no_focus_on_map: bool,
     size_state: TopLevelSizeState,
@@ -917,6 +944,9 @@ impl Render for EmacsWindowView {
                 );
             }))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                if cx.has_active_drag() {
+                    return;
+                }
                 let (target_id, x, y, child_cursor) = this.hit_test(event.position);
                 if child_cursor != this.hovered_child_cursor {
                     this.hovered_child_cursor = child_cursor;
@@ -931,6 +961,25 @@ impl Render for EmacsWindowView {
                     ..Default::default()
                 });
             }))
+            .on_drop::<ExternalPaths>(cx.listener(
+                move |this, paths: &ExternalPaths, window, _cx| {
+                    if let Some(encoded) = encode_drop_paths(paths.paths()) {
+                        let text_id = store_event_text(encoded);
+                        if text_id != 0 {
+                            let (target_id, x, y, _) = this.hit_test(window.mouse_position());
+                            push_event(GpuiEvent {
+                                kind: GPUI_EVENT_DROP_FILES,
+                                code: text_id,
+                                modifiers: modifiers_to_bits(&window.modifiers()),
+                                window_id: target_id,
+                                width: x,
+                                height: y,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                },
+            ))
             .on_mouse_exit(cx.listener(move |this, _event, _window, cx| {
                 if this.hovered_child_cursor.take().is_some() {
                     cx.notify();
@@ -1258,6 +1307,10 @@ async fn handle_commands(
                                 window.focus(&focus_handle, cx);
                             }
                             let initial_sf = window.scale_factor();
+                            let initial_dark = appearance_is_dark(window.appearance());
+                            if let Some(rt) = runtime() {
+                                rt.is_dark.store(initial_dark, Ordering::Relaxed);
+                            }
                             update_window_scale(window_id, window, cx);
                             refresh_monitors(cx);
                             if (initial_sf - 1.0).abs() > 0.001 {
@@ -1308,6 +1361,26 @@ async fn handle_commands(
                                         });
                                     },
                                 );
+                                // `gpui_platform_linux` holds a mutable RefCell borrow while
+                                // invoking appearance observers; only push an event here.
+                                let appearance_sub = cx.observe_window_appearance(
+                                    window,
+                                    move |view: &mut EmacsWindowView, window, _cx| {
+                                        let dark = appearance_is_dark(window.appearance());
+                                        if view.last_dark != Some(dark) {
+                                            view.last_dark = Some(dark);
+                                            if let Some(rt) = runtime() {
+                                                rt.is_dark.store(dark, Ordering::Relaxed);
+                                            }
+                                            push_event(GpuiEvent {
+                                                kind: GPUI_EVENT_APPEARANCE,
+                                                window_id,
+                                                focused: u8::from(dark),
+                                                ..Default::default()
+                                            });
+                                        }
+                                    },
+                                );
 
                                 EmacsWindowView {
                                     window_id,
@@ -1315,6 +1388,7 @@ async fn handle_commands(
                                     cursor_style: CursorStyle::Arrow,
                                     hovered_child_cursor: None,
                                     last_scale_factor: initial_sf,
+                                    last_dark: Some(initial_dark),
                                     no_accept_focus,
                                     no_focus_on_map,
                                     size_state: TopLevelSizeState::new(initial_w, initial_h),
@@ -1326,7 +1400,7 @@ async fn handle_commands(
                                     focus_handle,
                                     scene: WindowScene::default(),
                                     child_frames: Vec::new(),
-                                    _subscriptions: vec![bounds_sub, active_sub],
+                                    _subscriptions: vec![bounds_sub, active_sub, appearance_sub],
                                 }
                             })
                         },
@@ -2082,6 +2156,13 @@ pub extern "C" fn gpui_rust_get_window_scale_factor(window_id: u64) -> f64 {
         .ok()
         .and_then(|map| map.get(&window_id).copied())
         .unwrap_or(1.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_is_dark_appearance() -> bool {
+    runtime()
+        .map(|rt| rt.is_dark.load(Ordering::Relaxed))
+        .unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
@@ -2948,6 +3029,24 @@ mod tests {
         assert_eq!(
             state.plan_resize(900, 600, 1920, 1080, true),
             TopLevelResizeAction::ResyncEmacs(1920, 1080)
+        );
+    }
+
+    #[test]
+    fn encodes_drop_paths_and_maps_appearance_variants() {
+        assert!(!appearance_is_dark(WindowAppearance::Light));
+        assert!(!appearance_is_dark(WindowAppearance::VibrantLight));
+        assert!(appearance_is_dark(WindowAppearance::Dark));
+        assert!(appearance_is_dark(WindowAppearance::VibrantDark));
+
+        assert_eq!(encode_drop_paths(&[]), None);
+        let paths = vec![
+            PathBuf::from("/tmp/hello.txt"),
+            PathBuf::from("/tmp/world 世界.el"),
+        ];
+        assert_eq!(
+            encode_drop_paths(&paths).as_deref(),
+            Some("/tmp/hello.txt\0/tmp/world 世界.el")
         );
     }
 }
