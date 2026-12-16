@@ -1417,10 +1417,23 @@ DEFUN ("x-show-tip", Fx_show_tip, Sx_show_tip, 1, 6, 0,
   tip_f->top_pos = tip_y;
   FRAME_PIXEL_WIDTH (tip_f) = width;
   FRAME_PIXEL_HEIGHT (tip_f) = height;
+  w->pixel_left = ibw;
+  w->pixel_top = ibw;
+  w->pixel_width = max (width - 2 * ibw, 1);
+  w->pixel_height = max (height - 2 * ibw, 1);
   if (FRAME_GPUI_WINDOW (tip_f))
     {
       gpui_rust_set_window_position (FRAME_GPUI_WINDOW (tip_f), tip_x, tip_y);
       gpui_rust_resize_window (FRAME_GPUI_WINDOW (tip_f), width, height);
+    }
+  struct gpui_output *tip_out = FRAME_OUTPUT_DATA (tip_f);
+  if (tip_out)
+    {
+      tip_out->pending_ops_count = 0;
+      tip_out->pending_text_len = 0;
+      tip_out->pending_clear = true;
+      tip_out->pending_dirty = true;
+      tip_out->bg_rgb = (uint32_t) (FRAME_BACKGROUND_PIXEL (tip_f) & 0x00ffffffu);
     }
   gpui_visualize_frame (tip_f);
 

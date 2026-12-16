@@ -54,6 +54,7 @@ get_keysym_name (int keysym)
 
 static bool gpui_main_thread_active;
 static int gpui_event_fd = -1;
+static bool any_help_event_p;
 
 struct gpui_emacs_thread_args
 {
@@ -286,12 +287,13 @@ gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
   gpui_update_highlight_frame (dpyinfo);
 }
 
-static void
+static bool
 gpui_note_mouse_movement (struct frame *f, int x, int y, Time timestamp)
 {
   struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
   Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
   struct gpui_rect *r = &dpyinfo->last_mouse_glyph;
+  bool sent_help = false;
 
   dpyinfo->last_mouse_movement_time = timestamp;
   dpyinfo->last_mouse_motion_frame = f;
@@ -317,14 +319,19 @@ gpui_note_mouse_movement (struct frame *f, int x, int y, Time timestamp)
       note_mouse_highlight (f, x, y);
       remember_mouse_glyph (f, x, y, r);
       dpyinfo->last_mouse_glyph_frame = f;
+      gpui_flush (f);
 
       if (!NILP (help_echo_string) || !NILP (previous_help_echo_string))
 	{
 	  XSETFRAME (frame, f);
+	  any_help_event_p = true;
 	  gen_help_event (help_echo_string, frame, help_echo_window,
 			  help_echo_object, help_echo_pos);
+	  sent_help = true;
 	}
     }
+
+  return sent_help;
 }
 
 static void
@@ -535,6 +542,7 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  {
 	    int btn = (int) ev.code;
 	    bool pressed = ev.focused != 0;
+	    int mods = gpui_modifiers_to_emacs (ev.modifiers);
 
 	    if (pressed && !FRAME_NO_ACCEPT_FOCUS (f)
 		&& dpyinfo->focused_frame != f
@@ -559,37 +567,100 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	    dpyinfo->last_mouse_movement_time = ev.timestamp_ms;
 	    dpyinfo->last_mouse_frame = f;
 
+	    bool tab_bar_p = false;
+	    bool tool_bar_p = false;
+	    Lisp_Object tab_bar_arg = Qnil;
+
+	    if (WINDOWP (f->tab_bar_window)
+		&& WINDOW_TOTAL_LINES (XWINDOW (f->tab_bar_window)))
+	      {
+		Lisp_Object win
+		  = window_from_coordinates (f, ev.width, ev.height,
+					     0, true, true, true);
+		tab_bar_p = EQ (win, f->tab_bar_window);
+		if (tab_bar_p && btn < 4)
+		  {
+		    tab_bar_arg = handle_tab_bar_click (f, ev.width, ev.height,
+							pressed, mods);
+		    gpui_flush (f);
+		  }
+	      }
+
+	    if (WINDOWP (f->tool_bar_window)
+		&& WINDOW_TOTAL_LINES (XWINDOW (f->tool_bar_window)))
+	      {
+		Lisp_Object win
+		  = window_from_coordinates (f, ev.width, ev.height,
+					     0, true, true, true);
+		tool_bar_p = (EQ (win, f->tool_bar_window)
+			      && (pressed || f->last_tool_bar_item != -1));
+		if (tool_bar_p && btn < 4)
+		  {
+		    /* Ensure mouse_face highlight is positioned on the item if
+		       a click arrived without prior hover motion.  */
+		    if (pressed
+			&& !EQ (MOUSE_HL_INFO (f)->mouse_face_window,
+				f->tool_bar_window))
+		      note_mouse_highlight (f, ev.width, ev.height);
+		    handle_tool_bar_click (f, ev.width, ev.height,
+					   pressed, mods);
+		    gpui_flush (f);
+		    if (!pressed)
+		      count++;
+		  }
+	      }
+
 	    if (pressed)
-	      dpyinfo->grabbed |= (1 << btn);
+	      {
+		dpyinfo->grabbed |= (1 << btn);
+		if (!tab_bar_p)
+		  f->last_tab_bar_item = -1;
+		if (!tool_bar_p)
+		  f->last_tool_bar_item = -1;
+	      }
 	    else
 	      dpyinfo->grabbed &= ~(1 << btn);
 
 	    f->mouse_moved = false;
 	    dpyinfo->last_mouse_glyph_frame = NULL;
 
-	    inev.kind = MOUSE_CLICK_EVENT;
-	    inev.code = btn - 1;
-	    inev.modifiers = (gpui_modifiers_to_emacs (ev.modifiers)
-			      | (pressed ? down_modifier : up_modifier));
-	    XSETINT (inev.x, ev.width);
-	    XSETINT (inev.y, ev.height);
-	    XSETFRAME (inev.frame_or_window, f);
-	    inev.timestamp = ev.timestamp_ms;
-	    inev.arg = Qnil;
+	    if (!(tab_bar_p && NILP (tab_bar_arg)) && !tool_bar_p)
+	      {
+		inev.kind = MOUSE_CLICK_EVENT;
+		inev.code = btn - 1;
+		inev.modifiers = (mods | (pressed ? down_modifier : up_modifier));
+		XSETINT (inev.x, ev.width);
+		XSETINT (inev.y, ev.height);
+		XSETFRAME (inev.frame_or_window, f);
+		inev.timestamp = ev.timestamp_ms;
+		inev.arg = tab_bar_p ? tab_bar_arg : Qnil;
+	      }
 	  }
 	  break;
 
 	case GPUI_EVENT_MOUSE_MOVE:
 	  if (!f)
 	    break;
-	  gpui_note_mouse_movement (f, ev.width, ev.height, ev.timestamp_ms);
+	  if (gpui_note_mouse_movement (f, ev.width, ev.height,
+					ev.timestamp_ms))
+	    count++;
 	  break;
 
 	case GPUI_EVENT_MOUSE_EXIT:
 	  if (!f)
 	    break;
 	  note_mouse_highlight (f, -1, -1);
+	  gpui_flush (f);
 	  dpyinfo->last_mouse_glyph_frame = NULL;
+	  if (any_help_event_p)
+	    {
+	      Lisp_Object frame;
+	      XSETFRAME (frame, f);
+	      help_echo_string = Qnil;
+	      any_help_event_p = false;
+	      gen_help_event (Qnil, frame, Qnil, Qnil, 0);
+	      count++;
+	    }
 	  break;
 
 	case GPUI_EVENT_SCROLL:
@@ -1273,11 +1344,16 @@ gpui_shift_glyphs_for_insert (struct frame *f, int x, int y,
 }
 
 static void
+gpui_sync_scroll_bars_now (struct frame *f);
+
+static void
 gpui_commit_frame (struct frame *f)
 {
   struct gpui_output *out = FRAME_OUTPUT_DATA (f);
   if (!out || !FRAME_GPUI_WINDOW (f))
     return;
+  if (out->scroll_bars_dirty)
+    gpui_sync_scroll_bars_now (f);
   if (!out->pending_dirty && !out->pending_clear && out->pending_ops_count == 0)
     return;
 
@@ -2887,10 +2963,14 @@ gpui_implicitly_set_name (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
 static uint32_t gpui_next_scroll_bar_id = 1;
 
 static void
-gpui_sync_scroll_bars (struct frame *f)
+gpui_sync_scroll_bars_now (struct frame *f)
 {
   if (!f || !FRAME_GPUI_WINDOW (f))
     return;
+
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out)
+    out->scroll_bars_dirty = false;
 
   size_t count = 0;
   for (Lisp_Object b = FRAME_SCROLL_BARS (f);
@@ -2929,6 +3009,20 @@ gpui_sync_scroll_bars (struct frame *f)
 
   gpui_rust_set_scroll_bars (FRAME_GPUI_WINDOW (f), specs, count);
   xfree (specs);
+}
+
+static void
+gpui_sync_scroll_bars (struct frame *f)
+{
+  if (!f || !FRAME_GPUI_WINDOW (f))
+    return;
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out && out->update_depth > 0)
+    {
+      out->scroll_bars_dirty = true;
+      return;
+    }
+  gpui_sync_scroll_bars_now (f);
 }
 
 static void
@@ -3053,6 +3147,11 @@ gpui_set_vertical_scroll_bar (struct window *w, int portion,
   int left = WINDOW_SCROLL_BAR_AREA_X (w);
   int width = WINDOW_SCROLL_BAR_AREA_WIDTH (w);
 
+  if (MINI_WINDOW_P (w)
+      && (whole <= 0 || portion >= whole
+	  || height < max (FRAME_LINE_HEIGHT (f) * 2, 24)))
+    return;
+
   block_input ();
   bool changed = false;
   struct scroll_bar *bar;
@@ -3102,6 +3201,9 @@ gpui_set_horizontal_scroll_bar (struct window *w, int portion,
   window_box (w, ANY_AREA, &left, NULL, &width, NULL);
   int top = WINDOW_SCROLL_BAR_AREA_Y (w);
   int height = WINDOW_SCROLL_BAR_AREA_HEIGHT (w);
+
+  if (MINI_WINDOW_P (w) && (whole <= 0 || portion >= whole))
+    return;
 
   block_input ();
   bool changed = false;
@@ -3353,6 +3455,7 @@ gpui_term_init (void)
 
   block_input ();
 
+  any_help_event_p = false;
   Fset_input_interrupt_mode (Qt);
   baud_rate = 19200;
 
