@@ -1,4 +1,4 @@
-/* Minimal GPUI font driver for Phase 1 skeleton window bring-up.
+/* GPUI font driver backed by GPUI's TextSystem via FFI.
    Copyright (C) 2026 Free Software Foundation, Inc.
 
 This file is part of GNU Emacs.
@@ -18,14 +18,33 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <config.h>
 
+#include <stdio.h>
+#include <string.h>
+
 #include "lisp.h"
 #include "dispextern.h"
 #include "frame.h"
 #include "font.h"
 #include "pdumper.h"
+#include "gpui_ffi.h"
 #include "gpuiterm.h"
 
+struct gpuifont_info
+{
+  struct font font;
+  uint32_t handle;
+  uint8_t is_monospace;
+};
+
 static Lisp_Object gpuifont_cache;
+
+uint32_t
+gpuifont_get_handle (struct font *font)
+{
+  if (!font || font->driver != &gpuifont_driver)
+    return 0;
+  return ((struct gpuifont_info *) font)->handle;
+}
 
 static Lisp_Object
 gpuifont_get_cache (struct frame *f)
@@ -39,88 +58,268 @@ gpuifont_get_cache (struct frame *f)
   return gpuifont_cache;
 }
 
+static bool
+gpuifont_family_is_alias (const char *name)
+{
+  return (xstrcasecmp (name, "monospace") == 0
+	  || xstrcasecmp (name, "fixed") == 0
+	  || xstrcasecmp (name, "mono") == 0
+	  || xstrcasecmp (name, "sans-serif") == 0
+	  || xstrcasecmp (name, "sans") == 0
+	  || xstrcasecmp (name, "serif") == 0
+	  || xstrcasecmp (name, "variable-pitch") == 0);
+}
+
+static bool
+gpuifont_family_exists (const char *requested, char *matched_buf, size_t buf_len)
+{
+  if (!requested || !*requested)
+    return false;
+
+  size_t count = gpui_rust_font_family_count ();
+  for (size_t i = 0; i < count; i++)
+    {
+      char buf[128];
+      if (!gpui_rust_font_family_name (i, buf, sizeof buf))
+	continue;
+      if (xstrcasecmp (buf, requested) == 0)
+	{
+	  if (matched_buf && buf_len > 0)
+	    {
+	      size_t n = strnlen (buf, buf_len - 1);
+	      memcpy (matched_buf, buf, n);
+	      matched_buf[n] = '\0';
+	    }
+	  return true;
+	}
+    }
+
+  if (gpuifont_family_is_alias (requested))
+    {
+      if (matched_buf && buf_len > 0)
+	{
+	  size_t n = strnlen (requested, buf_len - 1);
+	  memcpy (matched_buf, requested, n);
+	  matched_buf[n] = '\0';
+	}
+      return true;
+    }
+
+  return false;
+}
+
 static Lisp_Object
-gpuifont_make_entity (void)
+gpuifont_make_entity (Lisp_Object family_sym, Lisp_Object weight_val,
+		      Lisp_Object slant_val, Lisp_Object width_val,
+		      int size_px, int dpi)
 {
   Lisp_Object entity = font_make_entity ();
 
   ASET (entity, FONT_TYPE_INDEX, Qgpuifont);
   ASET (entity, FONT_FOUNDRY_INDEX, Qunknown);
-  ASET (entity, FONT_FAMILY_INDEX, Qmonospace);
+  ASET (entity, FONT_FAMILY_INDEX,
+	SYMBOLP (family_sym) ? family_sym : Qmonospace);
   ASET (entity, FONT_ADSTYLE_INDEX, Qnil);
   ASET (entity, FONT_REGISTRY_INDEX, Qiso10646_1);
-  FONT_SET_STYLE (entity, FONT_WEIGHT_INDEX, Qnormal);
-  FONT_SET_STYLE (entity, FONT_SLANT_INDEX, Qnormal);
-  FONT_SET_STYLE (entity, FONT_WIDTH_INDEX, Qnormal);
-  ASET (entity, FONT_SIZE_INDEX, make_fixnum (0));
-  ASET (entity, FONT_DPI_INDEX, make_fixnum (96));
+
+  if (FIXNUMP (weight_val))
+    ASET (entity, FONT_WEIGHT_INDEX, weight_val);
+  else
+    FONT_SET_STYLE (entity, FONT_WEIGHT_INDEX,
+		    NILP (weight_val) ? Qnormal : weight_val);
+
+  if (FIXNUMP (slant_val))
+    ASET (entity, FONT_SLANT_INDEX, slant_val);
+  else
+    FONT_SET_STYLE (entity, FONT_SLANT_INDEX,
+		    NILP (slant_val) ? Qnormal : slant_val);
+
+  if (FIXNUMP (width_val))
+    ASET (entity, FONT_WIDTH_INDEX, width_val);
+  else
+    FONT_SET_STYLE (entity, FONT_WIDTH_INDEX,
+		    NILP (width_val) ? Qnormal : width_val);
+
+  ASET (entity, FONT_SIZE_INDEX, make_fixnum (size_px > 0 ? size_px : 0));
+  ASET (entity, FONT_DPI_INDEX, make_fixnum (dpi > 0 ? dpi : 96));
   ASET (entity, FONT_SPACING_INDEX, make_fixnum (FONT_SPACING_MONO));
   ASET (entity, FONT_AVGWIDTH_INDEX, make_fixnum (0));
 
   return entity;
 }
 
+static void
+gpuifont_spec_style_vals (Lisp_Object font_spec,
+			  Lisp_Object *weight_out,
+			  Lisp_Object *slant_out,
+			  Lisp_Object *width_out)
+{
+  Lisp_Object w = AREF (font_spec, FONT_WEIGHT_INDEX);
+  Lisp_Object s = AREF (font_spec, FONT_SLANT_INDEX);
+  Lisp_Object wd = AREF (font_spec, FONT_WIDTH_INDEX);
+
+  *weight_out = (FIXNUMP (w) || SYMBOLP (w)) && !NILP (w) ? w : Qnormal;
+  *slant_out = (FIXNUMP (s) || SYMBOLP (s)) && !NILP (s) ? s : Qnormal;
+  *width_out = (FIXNUMP (wd) || SYMBOLP (wd)) && !NILP (wd) ? wd : Qnormal;
+}
+
 static Lisp_Object
 gpuifont_list (struct frame *f, Lisp_Object font_spec)
 {
-  ((void) f);
+  Lisp_Object family = AREF (font_spec, FONT_FAMILY_INDEX);
+  Lisp_Object weight_val, slant_val, width_val;
+  int dpi = f && FRAME_DISPLAY_INFO (f) ? (int) FRAME_DISPLAY_INFO (f)->resy : 96;
 
   if (CONSP (assq_no_quit (QCotf, AREF (font_spec, FONT_EXTRA_INDEX))))
     return Qnil;
 
-  return list1 (gpuifont_make_entity ());
+  /* Check registry: only handle Unicode / wildcards cleanly.  */
+  Lisp_Object registry = AREF (font_spec, FONT_REGISTRY_INDEX);
+  if (SYMBOLP (registry) && !NILP (registry)
+      && !EQ (registry, Qiso10646_1)
+      && !EQ (registry, Qunicode_bmp)
+      && !EQ (registry, intern_c_string ("unicode-sip")))
+    {
+      const char *reg_s = SSDATA (SYMBOL_NAME (registry));
+      if (strncmp (reg_s, "iso10646", 8) != 0
+	  && strncmp (reg_s, "unicode", 7) != 0
+	  && strncmp (reg_s, "ascii", 5) != 0
+	  && strncmp (reg_s, "iso8859-1", 9) != 0)
+	return Qnil;
+    }
+
+  gpuifont_spec_style_vals (font_spec, &weight_val, &slant_val, &width_val);
+
+  if (SYMBOLP (family) && !NILP (family))
+    {
+      const char *req = SSDATA (SYMBOL_NAME (family));
+      char matched[128];
+      if (!gpuifont_family_exists (req, matched, sizeof matched))
+	return Qnil;
+      return list1 (gpuifont_make_entity (intern (matched), weight_val,
+					  slant_val, width_val, 0, dpi));
+    }
+
+  Lisp_Object result = Qnil;
+  size_t count = gpui_rust_font_family_count ();
+  for (size_t i = count; i > 0; i--)
+    {
+      char buf[128];
+      if (gpui_rust_font_family_name (i - 1, buf, sizeof buf) && buf[0])
+	result = Fcons (gpuifont_make_entity (intern (buf), weight_val,
+					      slant_val, width_val, 0, dpi),
+			result);
+    }
+
+  result = Fcons (gpuifont_make_entity (Qmonospace, weight_val,
+					slant_val, width_val, 0, dpi),
+		  result);
+  return result;
 }
 
 static Lisp_Object
 gpuifont_match (struct frame *f, Lisp_Object font_spec)
 {
-  ((void) f);
-  ((void) font_spec);
-  return gpuifont_make_entity ();
+  Lisp_Object list = gpuifont_list (f, font_spec);
+  if (CONSP (list))
+    return XCAR (list);
+
+  Lisp_Object weight_val, slant_val, width_val;
+  int dpi = f && FRAME_DISPLAY_INFO (f) ? (int) FRAME_DISPLAY_INFO (f)->resy : 96;
+  gpuifont_spec_style_vals (font_spec, &weight_val, &slant_val, &width_val);
+  return gpuifont_make_entity (Qmonospace, weight_val, slant_val, width_val,
+			       0, dpi);
 }
 
 static Lisp_Object
 gpuifont_list_family (struct frame *f)
 {
   ((void) f);
-  return list1 (Qmonospace);
+
+  Lisp_Object list = Qnil;
+  size_t count = gpui_rust_font_family_count ();
+  for (size_t i = count; i > 0; i--)
+    {
+      char buf[128];
+      if (gpui_rust_font_family_name (i - 1, buf, sizeof buf) && buf[0])
+	list = Fcons (intern (buf), list);
+    }
+  list = Fcons (Qmonospace, list);
+  return list;
 }
 
 static Lisp_Object
 gpuifont_open (struct frame *f, Lisp_Object font_entity, int pixel_size)
 {
-  Lisp_Object font_object;
-  struct font *font;
+  Lisp_Object family = AREF (font_entity, FONT_FAMILY_INDEX);
+  const char *family_str
+    = (SYMBOLP (family) && !NILP (family))
+    ? SSDATA (SYMBOL_NAME (family))
+    : "monospace";
 
-  ((void) f);
+  int entity_size = (FIXNUMP (AREF (font_entity, FONT_SIZE_INDEX))
+		     ? XFIXNUM (AREF (font_entity, FONT_SIZE_INDEX))
+		     : 0);
+  if (entity_size > 0)
+    pixel_size = entity_size;
   if (pixel_size <= 0)
     pixel_size = 14;
 
-  font_object = font_make_object (VECSIZE (struct font),
-				  font_entity, pixel_size);
+  int weight = FONT_WEIGHT_NUMERIC (font_entity);
+  if (weight < 0)
+    weight = 80;
+  int slant = FONT_SLANT_NUMERIC (font_entity);
+  if (slant < 0)
+    slant = 100;
+
+  struct gpui_font_metrics metrics;
+  if (!gpui_rust_font_open (family_str, weight, slant, (float) pixel_size,
+			    &metrics))
+    return Qnil;
+
+  Lisp_Object font_object
+    = font_make_object (VECSIZE (struct gpuifont_info), font_entity, pixel_size);
   ASET (font_object, FONT_TYPE_INDEX, Qgpuifont);
 
-  font = XFONT_OBJECT (font_object);
+  struct gpuifont_info *info
+    = (struct gpuifont_info *) XFONT_OBJECT (font_object);
+  struct font *font = &info->font;
+
+  info->handle = metrics.font_handle;
+  info->is_monospace = metrics.is_monospace;
+
   font->driver = &gpuifont_driver;
   font->encoding_charset = -1;
   font->repertory_charset = -1;
   font->pixel_size = pixel_size;
-  font->ascent = 12;
-  font->descent = 4;
-  font->height = 16;
-  font->default_ascent = 12;
-  font->space_width = 8;
-  font->average_width = 8;
-  font->min_width = 8;
-  font->max_width = 8;
-  font->underline_thickness = 1;
-  font->underline_position = 1;
+  font->ascent = metrics.ascent > 0 ? metrics.ascent : 12;
+  font->descent = metrics.descent > 0 ? metrics.descent : 4;
+  font->height = (metrics.height > 0
+		  ? metrics.height
+		  : (font->ascent + font->descent));
+  font->default_ascent = font->ascent;
+  font->space_width = metrics.space_width > 0 ? metrics.space_width : 8;
+  font->average_width = (metrics.average_width > 0
+			 ? metrics.average_width
+			 : font->space_width);
+  font->min_width = metrics.min_width > 0 ? metrics.min_width : font->space_width;
+  font->max_width = metrics.max_width > 0 ? metrics.max_width : font->space_width;
+  font->underline_thickness
+    = metrics.underline_thickness > 0 ? metrics.underline_thickness : 1;
+  font->underline_position
+    = metrics.underline_position >= 0 ? metrics.underline_position : 1;
   font->baseline_offset = 0;
   font->vertical_centering = 0;
   font->relative_compose = 0;
 
-  font->props[FONT_NAME_INDEX] = build_string ("monospace-14");
-  font->props[FONT_FULLNAME_INDEX] = build_string ("monospace-14");
+  const char *resolved
+    = metrics.resolved_family[0] ? metrics.resolved_family : family_str;
+  char name_buf[192];
+  snprintf (name_buf, sizeof name_buf, "%s-%d", resolved, pixel_size);
+  Lisp_Object lname = build_string (name_buf);
+  font->props[FONT_NAME_INDEX] = lname;
+  font->props[FONT_FULLNAME_INDEX] = lname;
+  ((void) f);
 
   return font_object;
 }
@@ -128,40 +327,83 @@ gpuifont_open (struct frame *f, Lisp_Object font_entity, int pixel_size)
 static void
 gpuifont_close (struct font *font)
 {
-  ((void) font);
+  if (!font || font->driver != &gpuifont_driver)
+    return;
+  struct gpuifont_info *info = (struct gpuifont_info *) font;
+  if (info->handle != 0)
+    {
+      gpui_rust_font_close (info->handle);
+      info->handle = 0;
+    }
+}
+
+static int
+gpuifont_has_char (Lisp_Object font, int c)
+{
+  if (!FONT_OBJECT_P (font))
+    return -1;
+  uint32_t handle = gpuifont_get_handle (XFONT_OBJECT (font));
+  if (handle == 0 || c < 0)
+    return 0;
+  return gpui_rust_font_has_char (handle, (uint32_t) c) ? 1 : 0;
 }
 
 static unsigned int
 gpuifont_encode_char (struct font *font, int c)
 {
-  ((void) font);
-  return c >= 0 ? (unsigned int) c : FONT_INVALID_CODE;
+  if (c < 0)
+    return FONT_INVALID_CODE;
+  uint32_t handle = gpuifont_get_handle (font);
+  if (handle == 0)
+    return FONT_INVALID_CODE;
+  return gpui_rust_font_has_char (handle, (uint32_t) c)
+    ? (unsigned int) c
+    : FONT_INVALID_CODE;
 }
 
 static void
 gpuifont_text_extents (struct font *font, const unsigned int *code,
 		       int nglyphs, struct font_metrics *metrics)
 {
-  ((void) code);
   if (!metrics)
     return;
+  if (nglyphs <= 0 || !code)
+    {
+      metrics->width = 0;
+      metrics->lbearing = 0;
+      metrics->rbearing = 0;
+      metrics->ascent = font ? font->ascent : 12;
+      metrics->descent = font ? font->descent : 4;
+      return;
+    }
 
-  metrics->width = nglyphs * font->space_width;
-  metrics->lbearing = 0;
-  metrics->rbearing = metrics->width;
-  metrics->ascent = font->ascent;
-  metrics->descent = font->descent;
+  uint32_t handle = gpuifont_get_handle (font);
+  uint32_t stack_buf[256];
+  uint32_t *cps = stack_buf;
+  if (nglyphs > (int) (sizeof stack_buf / sizeof stack_buf[0]))
+    cps = xmalloc ((size_t) nglyphs * sizeof *cps);
+
+  for (int i = 0; i < nglyphs; i++)
+    cps[i] = code[i];
+
+  struct gpui_glyph_extents ext;
+  gpui_rust_font_text_extents (handle, cps, (size_t) nglyphs, &ext);
+
+  if (cps != stack_buf)
+    xfree (cps);
+
+  metrics->width = ext.width;
+  metrics->lbearing = ext.lbearing;
+  metrics->rbearing = ext.rbearing;
+  metrics->ascent = ext.ascent;
+  metrics->descent = ext.descent;
 }
 
 static int
 gpuifont_draw (struct glyph_string *s, int from, int to,
 	       int x, int y, bool with_background)
 {
-  ((void) s);
-  ((void) x);
-  ((void) y);
-  ((void) with_background);
-  return to - from;
+  return gpui_draw_glyphs_text (s, from, to, x, y, with_background);
 }
 
 struct font_driver const gpuifont_driver =
@@ -174,6 +416,7 @@ struct font_driver const gpuifont_driver =
     .list_family = gpuifont_list_family,
     .open_font = gpuifont_open,
     .close_font = gpuifont_close,
+    .has_char = gpuifont_has_char,
     .encode_char = gpuifont_encode_char,
     .text_extents = gpuifont_text_extents,
     .draw = gpuifont_draw,

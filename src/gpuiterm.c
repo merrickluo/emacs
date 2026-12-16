@@ -32,8 +32,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "termhooks.h"
 #include "termchar.h"
 #include "dispextern.h"
+#include "composite.h"
 #include "font.h"
 #include "fontset.h"
+#include "buffer.h"
 #include "window.h"
 #include "gpui_ffi.h"
 #include "gpuiterm.h"
@@ -224,6 +226,9 @@ gpui_modifiers_to_emacs (uint32_t mods)
 }
 
 static void
+gpui_flush (struct frame *f);
+
+static void
 gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
 {
   struct frame *old_hl = dpyinfo->highlight_frame;
@@ -248,9 +253,15 @@ gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
     dpyinfo->highlight_frame = NULL;
 
   if (old_hl && FRAME_LIVE_P (old_hl) && old_hl != dpyinfo->highlight_frame)
-    gui_update_cursor (old_hl, true);
+    {
+      gui_update_cursor (old_hl, true);
+      gpui_flush (old_hl);
+    }
   if (dpyinfo->highlight_frame)
-    gui_update_cursor (dpyinfo->highlight_frame, true);
+    {
+      gui_update_cursor (dpyinfo->highlight_frame, true);
+      gpui_flush (dpyinfo->highlight_frame);
+    }
 }
 
 static int
@@ -364,56 +375,834 @@ gpui_get_string_resource (void *rdb, const char *name, const char *class)
   return NULL;
 }
 
+static uint32_t
+gpui_pixel_to_rgb (unsigned long pixel)
+{
+  return (uint32_t) (pixel & 0x00ffffffu);
+}
+
+static void
+gpui_push_op (struct frame *f, const struct gpui_draw_op *op)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || !FRAME_GPUI_WINDOW (f))
+    return;
+
+  if (out->pending_ops_count == out->pending_ops_cap)
+    {
+      size_t new_cap = out->pending_ops_cap ? out->pending_ops_cap * 2 : 256;
+      out->pending_ops = xrealloc (out->pending_ops,
+				   new_cap * sizeof *out->pending_ops);
+      out->pending_ops_cap = new_cap;
+    }
+
+  out->pending_ops[out->pending_ops_count++] = *op;
+  out->pending_dirty = true;
+}
+
+static uint32_t
+gpui_push_text (struct frame *f, const uint8_t *bytes, size_t len)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || len == 0)
+    return 0;
+
+  if (out->pending_text_len + len > out->pending_text_cap)
+    {
+      size_t new_cap = out->pending_text_cap ? out->pending_text_cap : 4096;
+      while (new_cap < out->pending_text_len + len)
+	new_cap *= 2;
+      out->pending_text = xrealloc (out->pending_text, new_cap);
+      out->pending_text_cap = new_cap;
+    }
+
+  uint32_t offset = (uint32_t) out->pending_text_len;
+  memcpy (out->pending_text + out->pending_text_len, bytes, len);
+  out->pending_text_len += len;
+  return offset;
+}
+
+static void
+gpui_set_op_clip (struct gpui_draw_op *op, const NativeRectangle *clip)
+{
+  if (clip && clip->width > 0 && clip->height > 0)
+    {
+      op->has_clip = 1;
+      op->clip_x = clip->x;
+      op->clip_y = clip->y;
+      op->clip_w = clip->width;
+      op->clip_h = clip->height;
+    }
+  else
+    op->has_clip = 0;
+}
+
+static void
+gpui_emit_fill_rect (struct frame *f, int x, int y, int w, int h,
+		     unsigned long color, const NativeRectangle *clip)
+{
+  if (w <= 0 || h <= 0)
+    return;
+  struct gpui_draw_op op;
+  memset (&op, 0, sizeof op);
+  op.kind = GPUI_OP_FILL_RECT;
+  op.color_rgb = gpui_pixel_to_rgb (color);
+  op.x = x;
+  op.y = y;
+  op.width = w;
+  op.height = h;
+  gpui_set_op_clip (&op, clip);
+  gpui_push_op (f, &op);
+}
+
+static void
+gpui_emit_stroke_rect (struct frame *f, int x, int y, int w, int h,
+		       int thickness, unsigned long color,
+		       const NativeRectangle *clip)
+{
+  if (w <= 0 || h <= 0)
+    return;
+  struct gpui_draw_op op;
+  memset (&op, 0, sizeof op);
+  op.kind = GPUI_OP_STROKE_RECT;
+  op.color_rgb = gpui_pixel_to_rgb (color);
+  op.x = x;
+  op.y = y;
+  op.width = w;
+  op.height = h;
+  op.thickness = max (thickness, 1);
+  gpui_set_op_clip (&op, clip);
+  gpui_push_op (f, &op);
+}
+
+static void
+gpui_emit_underline (struct frame *f, int x, int y, int w, int thickness,
+		     unsigned long color, bool wavy,
+		     const NativeRectangle *clip)
+{
+  if (w <= 0)
+    return;
+  struct gpui_draw_op op;
+  memset (&op, 0, sizeof op);
+  op.kind = GPUI_OP_UNDERLINE;
+  op.color_rgb = gpui_pixel_to_rgb (color);
+  op.x = x;
+  op.y = y;
+  op.width = w;
+  op.height = max (thickness, 1);
+  op.thickness = max (thickness, 1);
+  op.wavy = wavy ? 1 : 0;
+  gpui_set_op_clip (&op, clip);
+  gpui_push_op (f, &op);
+}
+
+static void
+gpui_commit_frame (struct frame *f)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || !FRAME_GPUI_WINDOW (f))
+    return;
+  if (!out->pending_dirty && !out->pending_clear && out->pending_ops_count == 0)
+    return;
+
+  gpui_rust_commit_ops (FRAME_GPUI_WINDOW (f),
+			out->pending_clear,
+			out->bg_rgb,
+			out->pending_ops,
+			out->pending_ops_count,
+			out->pending_text,
+			out->pending_text_len);
+  out->pending_ops_count = 0;
+  out->pending_text_len = 0;
+  out->pending_clear = false;
+  out->pending_dirty = false;
+}
+
 static void
 gpui_flush (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || out->update_depth > 0)
+    return;
+  gpui_commit_frame (f);
 }
 
 static void
 gpui_update_begin (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out)
+    out->update_depth++;
 }
 
 static void
 gpui_update_end (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out)
+    return;
+  if (out->update_depth > 0)
+    out->update_depth--;
+  if (out->update_depth == 0)
+    gpui_commit_frame (f);
 }
 
 static void
 gpui_frame_up_to_date (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out && out->update_depth == 0)
+    gpui_commit_frame (f);
 }
 
 static void
 gpui_clear_frame (struct frame *f)
 {
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out)
+    {
+      out->pending_ops_count = 0;
+      out->pending_text_len = 0;
+      out->pending_clear = true;
+      out->pending_dirty = true;
+      out->bg_rgb = gpui_pixel_to_rgb (FRAME_BACKGROUND_PIXEL (f));
+    }
   mark_window_cursors_off (XWINDOW (FRAME_ROOT_WINDOW (f)));
+  gpui_flush (f);
 }
 
 static void
 gpui_clear_frame_area (struct frame *f, int x, int y, int width, int height)
 {
-  ((void) f);
-  ((void) x);
-  ((void) y);
-  ((void) width);
-  ((void) height);
+  gpui_emit_fill_rect (f, x, y, width, height,
+		       FRAME_BACKGROUND_PIXEL (f), NULL);
+  gpui_flush (f);
 }
 
 static void
 gpui_clear_under_internal_border (struct frame *f)
 {
-  ((void) f);
+  if (FRAME_INTERNAL_BORDER_WIDTH (f) <= 0 || !FRAME_FACE_CACHE (f))
+    return;
+
+  int border = FRAME_INTERNAL_BORDER_WIDTH (f);
+  int width = FRAME_PIXEL_WIDTH (f);
+  int height = FRAME_PIXEL_HEIGHT (f);
+  int margin = FRAME_TOP_MARGIN_HEIGHT (f);
+  int bottom_margin = FRAME_BOTTOM_MARGIN_HEIGHT (f);
+  int face_id = (FRAME_PARENT_FRAME (f)
+		 ? (!NILP (Vface_remapping_alist)
+		    ? lookup_basic_face (NULL, f, CHILD_FRAME_BORDER_FACE_ID)
+		    : CHILD_FRAME_BORDER_FACE_ID)
+		 : (!NILP (Vface_remapping_alist)
+		    ? lookup_basic_face (NULL, f, INTERNAL_BORDER_FACE_ID)
+		    : INTERNAL_BORDER_FACE_ID));
+  struct face *face = FACE_FROM_ID_OR_NULL (f, face_id);
+  unsigned long color = face ? face->background : FRAME_BACKGROUND_PIXEL (f);
+
+  gpui_emit_fill_rect (f, 0, margin, width, border, color, NULL);
+  gpui_emit_fill_rect (f, 0, 0, border, height, color, NULL);
+  gpui_emit_fill_rect (f, width - border, 0, border, height, color, NULL);
+  gpui_emit_fill_rect (f, 0, height - bottom_margin - border,
+		       width, border, color, NULL);
+}
+
+static void
+gpui_merge_cursor_colors (struct glyph_string *s,
+			  unsigned long *fg_out,
+			  unsigned long *bg_out)
+{
+  unsigned long bg = FRAME_CURSOR_COLOR (s->f).pixel;
+  unsigned long fg = (s->face->background_defaulted_p
+		      ? FRAME_BACKGROUND_PIXEL (s->f)
+		      : s->face->background);
+
+  if (bg == fg)
+    fg = FRAME_BACKGROUND_PIXEL (s->f);
+  if (bg == fg)
+    fg = s->face->foreground;
+
+  if (bg == s->face->background && fg == s->face->foreground)
+    {
+      bg = s->face->foreground;
+      fg = s->face->background;
+    }
+
+  if (fg_out)
+    *fg_out = fg;
+  if (bg_out)
+    *bg_out = bg;
+}
+
+static void
+gpui_effective_colors (struct glyph_string *s,
+		       unsigned long *fg_out,
+		       unsigned long *bg_out)
+{
+  if (s->hl == DRAW_CURSOR)
+    gpui_merge_cursor_colors (s, fg_out, bg_out);
+  else
+    {
+      if (fg_out)
+	*fg_out = s->face->foreground;
+      if (bg_out)
+	*bg_out = (s->face->background_defaulted_p
+		   ? FRAME_BACKGROUND_PIXEL (s->f)
+		   : s->face->background);
+    }
+}
+
+int
+gpui_draw_glyphs_text (struct glyph_string *s, int from, int to,
+		       int x, int y, bool with_background)
+{
+  int n = to - from;
+  if (n <= 0 || !s || !s->f)
+    return 0;
+
+  NativeRectangle clip;
+  get_glyph_string_clip_rect (s, &clip);
+
+  unsigned long fg, bg;
+  gpui_effective_colors (s, &fg, &bg);
+
+  if (with_background && !s->background_filled_p)
+    {
+      gpui_emit_fill_rect (s->f, s->x, s->y, s->background_width, s->height,
+			   bg, &clip);
+      s->background_filled_p = 1;
+    }
+
+  int len_bytes = 0;
+  int max_bytes = n * MAX_MULTIBYTE_LENGTH;
+  uint8_t stack_buf[512];
+  uint8_t *buf = stack_buf;
+  if (max_bytes > (int) sizeof stack_buf)
+    buf = xmalloc ((size_t) max_bytes);
+
+  for (int i = from; i < to; i++)
+    {
+      unsigned int code = s->char2b[i];
+      if (code == 0 || code == '\n' || code == '\r')
+	buf[len_bytes++] = ' ';
+      else
+	len_bytes += CHAR_STRING ((int) code, buf + len_bytes);
+    }
+
+  if (len_bytes > 0)
+    {
+      uint32_t text_offset = gpui_push_text (s->f, buf, (size_t) len_bytes);
+      struct gpui_draw_op op;
+      memset (&op, 0, sizeof op);
+      op.kind = GPUI_OP_TEXT_RUN;
+      op.color_rgb = gpui_pixel_to_rgb (fg);
+      op.x = x;
+      op.y = s->y;
+      op.width = max (s->width, 1);
+      op.height = max (s->height, 1);
+      op.baseline_y = y;
+      op.font_handle = gpuifont_get_handle (s->font);
+      op.text_offset = text_offset;
+      op.text_len = (uint32_t) len_bytes;
+      gpui_set_op_clip (&op, &clip);
+      gpui_push_op (s->f, &op);
+    }
+
+  if (buf != stack_buf)
+    xfree (buf);
+
+  return n;
+}
+
+static void
+gpui_draw_background_fill (struct glyph_string *s,
+			   const NativeRectangle *clip)
+{
+  if (s->background_filled_p)
+    return;
+
+  unsigned long bg;
+  gpui_effective_colors (s, NULL, &bg);
+  gpui_emit_fill_rect (s->f, s->x, s->y, s->background_width, s->height,
+		       bg, clip);
+  s->background_filled_p = 1;
+}
+
+static void
+gpui_draw_glyph_string_foreground (struct glyph_string *s,
+				   const NativeRectangle *clip)
+{
+  struct face *face = s->face;
+  int x = s->x;
+  if (face->box != FACE_NO_BOX && s->first_glyph->left_box_line_p)
+    x += max (face->box_vertical_line_width, 0);
+
+  if (s->font_not_found_p || !s->font)
+    {
+      unsigned long fg;
+      gpui_effective_colors (s, &fg, NULL);
+      for (int i = 0; i < s->nchars; i++)
+	{
+	  struct glyph *g = s->first_glyph + i;
+	  gpui_emit_stroke_rect (s->f, x, s->y, g->pixel_width, s->height,
+				 1, fg, clip);
+	  x += g->pixel_width;
+	}
+      return;
+    }
+
+  struct font *ft = s->font;
+  int off = ft->baseline_offset;
+  if (ft->vertical_centering)
+    off = VCENTER_BASELINE_OFFSET (ft, s->f) - off;
+  int y = s->ybase - off;
+
+  bool with_bg = !(s->for_overlaps
+		   || (s->background_filled_p && s->hl != DRAW_CURSOR));
+  ft->driver->draw (s, 0, s->nchars, x, y, with_bg);
+
+  if (face->overstrike)
+    ft->driver->draw (s, 0, s->nchars, x + 1, y, false);
+}
+
+static void
+gpui_draw_composite_glyph_string_foreground (struct glyph_string *s,
+					     const NativeRectangle *clip)
+{
+  struct face *face = s->face;
+  struct font *font = s->font;
+  if (!font)
+    {
+      gpui_draw_glyph_string_foreground (s, clip);
+      return;
+    }
+
+  int x = s->x;
+  if (face->box != FACE_NO_BOX && s->first_glyph->left_box_line_p)
+    x += max (face->box_vertical_line_width, 0);
+
+  if (s->cmp_from > 0 && !s->first_glyph->u.cmp.automatic)
+    {
+      /* Overlap glyphs already handled when drawing the base component.  */
+    }
+  else if (!s->first_glyph->u.cmp.automatic && s->cmp)
+    {
+      int y = s->ybase;
+      for (int i = 0, j = s->cmp_from; i < s->nchars; i++, j++)
+	if (COMPOSITION_GLYPH (s->cmp, j) != '\t')
+	  {
+	    int xx = x + s->cmp->offsets[j * 2];
+	    int yy = y - s->cmp->offsets[j * 2 + 1];
+	    font->driver->draw (s, j, j + 1, xx, yy, false);
+	    if (face->overstrike)
+	      font->driver->draw (s, j, j + 1, xx + 1, yy, false);
+	  }
+    }
+  else if (s->first_glyph->u.cmp.automatic)
+    {
+      Lisp_Object gstring = composition_gstring_from_id (s->cmp_id);
+      int y = s->ybase;
+      int width = 0;
+      ptrdiff_t i, j;
+
+      for (i = j = s->cmp_from; i < s->cmp_to; i++)
+	{
+	  Lisp_Object glyph = LGSTRING_GLYPH (gstring, i);
+	  if (NILP (LGLYPH_ADJUSTMENT (glyph)))
+	    width += LGLYPH_WIDTH (glyph);
+	  else
+	    {
+	      if (j < i)
+		{
+		  font->driver->draw (s, (int) j, (int) i, x, y, false);
+		  if (face->overstrike)
+		    font->driver->draw (s, (int) j, (int) i, x + 1, y, false);
+		  x += width;
+		}
+	      int xoff = LGLYPH_XOFF (glyph);
+	      int yoff = LGLYPH_YOFF (glyph);
+	      int wadjust = LGLYPH_WADJUST (glyph);
+	      font->driver->draw (s, (int) i, (int) i + 1,
+				  x + xoff, y + yoff, false);
+	      if (face->overstrike)
+		font->driver->draw (s, (int) i, (int) i + 1,
+				    x + xoff + 1, y + yoff, false);
+	      x += wadjust;
+	      j = i + 1;
+	      width = 0;
+	    }
+	}
+      if (j < i)
+	{
+	  font->driver->draw (s, (int) j, (int) i, x, y, false);
+	  if (face->overstrike)
+	    font->driver->draw (s, (int) j, (int) i, x + 1, y, false);
+	}
+    }
+}
+
+static void
+gpui_draw_glyphless_glyph_string_foreground (struct glyph_string *s,
+					     const NativeRectangle *clip)
+{
+  struct glyph *glyph = s->first_glyph;
+  unsigned int char2b[8];
+  int x = s->x;
+  struct face *face = s->face;
+  unsigned long fg;
+
+  if (face && face->box != FACE_NO_BOX && s->first_glyph->left_box_line_p)
+    x += max (face->box_vertical_line_width, 0);
+
+  gpui_effective_colors (s, &fg, NULL);
+  unsigned int *saved_char2b = s->char2b;
+  s->char2b = char2b;
+
+  for (int i = 0; i < s->nchars; i++, glyph++)
+    {
+      char buf[8];
+      const char *str = NULL;
+      int len = glyph->u.glyphless.len;
+
+      if (glyph->u.glyphless.method == GLYPHLESS_DISPLAY_ACRONYM)
+	{
+	  if (len > 0
+	      && CHAR_TABLE_P (Vglyphless_char_display)
+	      && (CHAR_TABLE_EXTRA_SLOTS (XCHAR_TABLE (Vglyphless_char_display))
+		  >= 1))
+	    {
+	      Lisp_Object acronym
+		= (!glyph->u.glyphless.for_no_font
+		   ? CHAR_TABLE_REF (Vglyphless_char_display,
+				     glyph->u.glyphless.ch)
+		   : XCHAR_TABLE (Vglyphless_char_display)->extras[0]);
+	      if (CONSP (acronym))
+		acronym = XCAR (acronym);
+	      if (STRINGP (acronym))
+		str = SSDATA (acronym);
+	    }
+	}
+      else if (glyph->u.glyphless.method == GLYPHLESS_DISPLAY_HEX_CODE)
+	{
+	  unsigned int ch = glyph->u.glyphless.ch;
+	  eassume (ch <= MAX_CHAR);
+	  snprintf (buf, sizeof buf, "%0*X", ch < 0x10000 ? 4 : 6, ch);
+	  str = buf;
+	}
+
+      if (str && s->font)
+	{
+	  int actual_len = min (len, (int) (sizeof char2b / sizeof char2b[0]));
+	  int upper_len = (actual_len + 1) / 2;
+	  for (int j = 0; j < actual_len; j++)
+	    char2b[j] = s->font->driver->encode_char (s->font, str[j]);
+
+	  s->font->driver->draw (s, 0, upper_len,
+				 x + glyph->slice.glyphless.upper_xoff,
+				 s->ybase + glyph->slice.glyphless.upper_yoff,
+				 false);
+	  s->font->driver->draw (s, upper_len, actual_len,
+				 x + glyph->slice.glyphless.lower_xoff,
+				 s->ybase + glyph->slice.glyphless.lower_yoff,
+				 false);
+	}
+
+      if (glyph->u.glyphless.method != GLYPHLESS_DISPLAY_THIN_SPACE)
+	gpui_emit_stroke_rect (s->f, x, s->ybase - glyph->ascent,
+			       glyph->pixel_width,
+			       glyph->ascent + glyph->descent,
+			       1, fg, clip);
+
+      x += glyph->pixel_width;
+    }
+
+  s->char2b = saved_char2b;
+}
+
+static void
+gpui_draw_stretch_glyph_string (struct glyph_string *s,
+				const NativeRectangle *clip)
+{
+  unsigned long bg;
+  gpui_effective_colors (s, NULL, &bg);
+
+  if (s->hl == DRAW_CURSOR && !x_stretch_cursor_p)
+    {
+      int background_width = s->background_width;
+      int x = s->x;
+
+      if (!s->row->reversed_p)
+	{
+	  int left_x = window_box_left_offset (s->w, TEXT_AREA);
+	  if (x < left_x)
+	    {
+	      background_width -= left_x - x;
+	      x = left_x;
+	    }
+	}
+      else
+	{
+	  int right_x = window_box_right (s->w, TEXT_AREA);
+	  if (x + background_width > right_x)
+	    background_width -= x - right_x;
+	  x += background_width;
+	}
+
+      int width = min (FRAME_COLUMN_WIDTH (s->f), background_width);
+      if (s->row->reversed_p)
+	x -= width;
+
+      gpui_emit_fill_rect (s->f, x, s->y, width, s->height, bg, clip);
+
+      if (width < background_width)
+	{
+	  int rest_x = s->row->reversed_p ? s->x : x + width;
+	  int rest_w = background_width - width;
+	  unsigned long rest_bg = (s->face->background_defaulted_p
+				   ? FRAME_BACKGROUND_PIXEL (s->f)
+				   : s->face->background);
+	  gpui_emit_fill_rect (s->f, rest_x, s->y, rest_w, s->height,
+			       rest_bg, clip);
+	}
+    }
+  else if (!s->background_filled_p)
+    {
+      int background_width = s->background_width;
+      int x = s->x;
+      int text_left_x = window_box_left (s->w, TEXT_AREA);
+
+      if (s->area == TEXT_AREA && x < text_left_x && !s->row->mode_line_p)
+	{
+	  background_width -= text_left_x - x;
+	  x = text_left_x;
+	}
+
+      if (background_width > 0)
+	{
+	  unsigned long plain_bg = (s->face->background_defaulted_p
+				    ? FRAME_BACKGROUND_PIXEL (s->f)
+				    : s->face->background);
+	  gpui_emit_fill_rect (s->f, x, s->y, background_width, s->height,
+			       plain_bg, clip);
+	}
+    }
+
+  s->background_filled_p = 1;
+}
+
+static void
+gpui_draw_string_box (struct glyph_string *s, const NativeRectangle *clip)
+{
+  struct face *face = s->face;
+  int hwidth = max (eabs (face->box_horizontal_line_width), 1);
+  int vwidth = max (eabs (face->box_vertical_line_width), 1);
+  int last_x = ((s->row->full_width_p && !s->w->pseudo_window_p)
+		? WINDOW_RIGHT_EDGE_X (s->w)
+		: window_box_right (s->w, s->area));
+
+  struct glyph *last_glyph;
+  if (s->cmp || s->img)
+    last_glyph = s->first_glyph;
+  else
+    last_glyph = s->first_glyph + s->nchars - 1;
+
+  int left_x = s->x;
+  int right_x = ((s->row->full_width_p && s->extends_to_end_of_line_p)
+		 ? last_x
+		 : min (last_x, s->x + s->background_width));
+  int box_w = right_x - left_x;
+  if (box_w <= 0)
+    return;
+
+  bool left_p = (s->first_glyph->left_box_line_p
+		 || (s->hl == DRAW_MOUSE_FACE
+		     && (s->prev == NULL || s->prev->hl != s->hl)));
+  bool right_p = (last_glyph->right_box_line_p
+		  || (s->hl == DRAW_MOUSE_FACE
+		      && (s->next == NULL || s->next->hl != s->hl)));
+  unsigned long box_color = face->box_color;
+
+  gpui_emit_fill_rect (s->f, left_x, s->y, box_w, hwidth, box_color, clip);
+  gpui_emit_fill_rect (s->f, left_x, s->y + s->height - hwidth,
+		       box_w, hwidth, box_color, clip);
+  if (left_p)
+    gpui_emit_fill_rect (s->f, left_x, s->y, vwidth, s->height,
+			 box_color, clip);
+  if (right_p)
+    gpui_emit_fill_rect (s->f, right_x - vwidth, s->y, vwidth, s->height,
+			 box_color, clip);
+}
+
+static void
+gpui_draw_text_decoration (struct glyph_string *s, int width, int x,
+			   const NativeRectangle *clip)
+{
+  struct face *face = s->face;
+  if (s->for_overlaps || width <= 0)
+    return;
+
+  unsigned long fg;
+  gpui_effective_colors (s, &fg, NULL);
+
+  if (face->underline)
+    {
+      unsigned long ul_color = fg;
+      if (s->hl != DRAW_CURSOR && !face->underline_defaulted_p)
+	ul_color = face->underline_color;
+
+      struct font *font = font_for_underline_metrics (s);
+      int thickness = (font && font->underline_thickness > 0
+		       ? font->underline_thickness : 1);
+      int position;
+      Lisp_Object val = WINDOW_BUFFER_LOCAL_VALUE (Qunderline_minimum_offset,
+						   s->w);
+      int minimum_offset = FIXNUMP (val) ? (int) max (0, XFIXNUM (val)) : 1;
+
+      val = WINDOW_BUFFER_LOCAL_VALUE (Qx_underline_at_descent_line, s->w);
+      bool at_descent = (!(NILP (val) || BASE_EQ (val, Qunbound))
+			 || face->underline_at_descent_line_p);
+
+      val = WINDOW_BUFFER_LOCAL_VALUE (Qx_use_underline_position_properties,
+				       s->w);
+      bool use_pos = !(NILP (val) || BASE_EQ (val, Qunbound));
+
+      if (at_descent)
+	position = ((s->height - thickness)
+		    - (s->ybase - s->y)
+		    - face->underline_pixels_above_descent_line);
+      else if (use_pos && font && font->underline_position >= 0)
+	position = font->underline_position;
+      else if (font)
+	position = (font->descent + 1) / 2;
+      else
+	position = minimum_offset;
+
+      position = max (position, minimum_offset);
+      if (s->y + s->height <= s->ybase + position)
+	position = (s->height - 1) - (s->ybase - s->y);
+      if (s->y + s->height < s->ybase + position + thickness)
+	thickness = (s->y + s->height) - (s->ybase + position);
+
+      int ul_y = s->ybase + position;
+      bool wavy = (face->underline == FACE_UNDERLINE_WAVE);
+      gpui_emit_underline (s->f, x, ul_y, width, max (thickness, 1),
+			   ul_color, wavy, clip);
+
+      if (face->underline == FACE_UNDERLINE_DOUBLE_LINE)
+	gpui_emit_underline (s->f, x, ul_y - max (thickness, 1) - 1,
+			     width, max (thickness, 1), ul_color, false, clip);
+    }
+
+  if (face->overline_p)
+    {
+      unsigned long ol_color
+	= (s->hl != DRAW_CURSOR && !face->overline_color_defaulted_p)
+	? face->overline_color : fg;
+      gpui_emit_fill_rect (s->f, x, s->y, width, 1, ol_color, clip);
+    }
+
+  if (face->strike_through_p)
+    {
+      unsigned long st_color
+	= (s->hl != DRAW_CURSOR && !face->strike_through_color_defaulted_p)
+	? face->strike_through_color : fg;
+      int sy = s->y + s->height / 2;
+      gpui_emit_fill_rect (s->f, x, sy, width, 1, st_color, clip);
+    }
 }
 
 static void
 gpui_draw_glyph_string (struct glyph_string *s)
 {
-  ((void) s);
+  if (!s || !s->f || !FRAME_GPUI_WINDOW (s->f))
+    return;
+
+  prepare_face_for_display (s->f, s->face);
+  s->stippled_p = false;
+
+  NativeRectangle clip;
+  get_glyph_string_clip_rect (s, &clip);
+
+  if (s->for_overlaps)
+    s->background_filled_p = 1;
+
+  switch (s->first_glyph->type)
+    {
+    case CHAR_GLYPH:
+      gpui_draw_background_fill (s, &clip);
+      gpui_draw_glyph_string_foreground (s, &clip);
+      break;
+
+    case STRETCH_GLYPH:
+      gpui_draw_stretch_glyph_string (s, &clip);
+      break;
+
+    case COMPOSITE_GLYPH:
+      if (s->cmp_from > 0 && !s->first_glyph->u.cmp.automatic)
+	s->background_filled_p = 1;
+      else
+	gpui_draw_background_fill (s, &clip);
+      gpui_draw_composite_glyph_string_foreground (s, &clip);
+      break;
+
+    case GLYPHLESS_GLYPH:
+      gpui_draw_background_fill (s, &clip);
+      gpui_draw_glyphless_glyph_string_foreground (s, &clip);
+      break;
+
+    case IMAGE_GLYPH:
+      gpui_draw_background_fill (s, &clip);
+      break;
+
+    default:
+      emacs_abort ();
+    }
+
+  if (!s->for_overlaps)
+    {
+      if (s->face->box != FACE_NO_BOX)
+	gpui_draw_string_box (s, &clip);
+      gpui_draw_text_decoration (s, s->width, s->x, &clip);
+    }
+}
+
+static void
+gpui_compute_glyph_string_overhangs (struct glyph_string *s)
+{
+  if (s->cmp == NULL
+      && (s->first_glyph->type == CHAR_GLYPH
+	  || s->first_glyph->type == COMPOSITE_GLYPH))
+    {
+      struct font_metrics metrics;
+      struct font *font = s->font;
+      if (font && font->driver && font->driver->text_extents)
+	{
+	  font->driver->text_extents (font, s->char2b, s->nchars, &metrics);
+	  s->right_overhang = (metrics.rbearing > metrics.width
+			       ? metrics.rbearing - metrics.width : 0);
+	  s->left_overhang = metrics.lbearing < 0 ? -metrics.lbearing : 0;
+	}
+    }
+  else if (s->cmp)
+    {
+      s->right_overhang = s->cmp->rbearing - s->cmp->pixel_width;
+      s->left_overhang = -s->cmp->lbearing;
+    }
+}
+
+static NativeRectangle
+gpui_row_clip_rect (struct window *w, struct glyph_row *row)
+{
+  NativeRectangle clip;
+  int wx, wy, ww;
+  window_box (w, TEXT_AREA, &wx, &wy, &ww, 0);
+  int y = WINDOW_TO_FRAME_PIXEL_Y (w, max (0, row->y));
+  y = max (y, wy);
+  clip.x = wx;
+  clip.y = y;
+  clip.width = ww;
+  clip.height = row->visible_height;
+  return clip;
 }
 
 static void
@@ -421,34 +1210,144 @@ gpui_draw_window_cursor (struct window *w, struct glyph_row *glyph_row,
 			 int x, int y, enum text_cursor_kinds cursor_type,
 			 int cursor_width, bool on_p, bool active_p)
 {
-  ((void) w);
-  ((void) glyph_row);
   ((void) x);
   ((void) y);
-  ((void) cursor_type);
-  ((void) cursor_width);
-  ((void) on_p);
   ((void) active_p);
+
+  if (!on_p)
+    return;
+
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  if (!FRAME_GPUI_WINDOW (f))
+    return;
+
+  w->phys_cursor_type = cursor_type;
+  w->phys_cursor_on_p = true;
+
+  if (glyph_row->exact_window_width_line_p
+      && (glyph_row->reversed_p
+	  ? (w->phys_cursor.hpos < 0)
+	  : (w->phys_cursor.hpos >= glyph_row->used[TEXT_AREA])))
+    {
+      glyph_row->cursor_in_fringe_p = true;
+      draw_fringe_bitmap (w, glyph_row, glyph_row->reversed_p);
+      return;
+    }
+
+  struct glyph *cursor_glyph = get_phys_cursor_glyph (w);
+  switch (cursor_type)
+    {
+    case HOLLOW_BOX_CURSOR:
+      if (cursor_glyph)
+	{
+	  int cx, cy, ch;
+	  get_phys_cursor_geometry (w, glyph_row, cursor_glyph, &cx, &cy, &ch);
+	  int wd = w->phys_cursor_width;
+	  if ((cursor_glyph->resolved_level & 1) != 0
+	      && cursor_glyph->pixel_width > wd)
+	    cx += cursor_glyph->pixel_width - wd;
+	  NativeRectangle clip = gpui_row_clip_rect (w, glyph_row);
+	  gpui_emit_stroke_rect (f, cx, cy, wd, ch, 1,
+				 FRAME_CURSOR_COLOR (f).pixel, &clip);
+	}
+      break;
+
+    case FILLED_BOX_CURSOR:
+      draw_phys_cursor_glyph (w, glyph_row, DRAW_CURSOR);
+      break;
+
+    case BAR_CURSOR:
+    case HBAR_CURSOR:
+      if (cursor_glyph)
+	{
+	  struct face *face = FACE_FROM_ID (f, cursor_glyph->face_id);
+	  unsigned long fg = (face->background == FRAME_CURSOR_COLOR (f).pixel
+			      ? face->foreground
+			      : FRAME_CURSOR_COLOR (f).pixel);
+	  NativeRectangle clip = gpui_row_clip_rect (w, glyph_row);
+	  if (cursor_type == BAR_CURSOR)
+	    {
+	      int cx = WINDOW_TEXT_TO_FRAME_PIXEL_X (w, w->phys_cursor.x);
+	      int cy = WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y);
+	      int wd = cursor_width < 0 ? FRAME_CURSOR_WIDTH (f) : cursor_width;
+	      wd = min (cursor_glyph->pixel_width, max (wd, 1));
+	      w->phys_cursor_width = wd;
+	      if ((cursor_glyph->resolved_level & 1) != 0)
+		cx += cursor_glyph->pixel_width - wd;
+	      gpui_emit_fill_rect (f, cx, cy, wd, glyph_row->height, fg, &clip);
+	    }
+	  else
+	    {
+	      int dummy_x, dummy_y, dummy_h;
+	      get_phys_cursor_geometry (w, glyph_row, cursor_glyph,
+					&dummy_x, &dummy_y, &dummy_h);
+	      int ht = cursor_width < 0 ? 2 : max (cursor_width, 1);
+	      ht = min (glyph_row->height, ht);
+	      int cx = WINDOW_TEXT_TO_FRAME_PIXEL_X (w, w->phys_cursor.x);
+	      int cy = WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y
+						+ glyph_row->height - ht);
+	      int wd = max (w->phys_cursor_width, 1);
+	      if ((cursor_glyph->resolved_level & 1) != 0
+		  && cursor_glyph->pixel_width > wd)
+		cx += cursor_glyph->pixel_width - wd;
+	      gpui_emit_fill_rect (f, cx, cy, wd, ht, fg, &clip);
+	    }
+	}
+      break;
+
+    case NO_CURSOR:
+      w->phys_cursor_width = 0;
+      break;
+
+    default:
+      emacs_abort ();
+    }
 }
 
 static void
 gpui_draw_vertical_window_border (struct window *w, int x, int y_0, int y_1)
 {
-  ((void) w);
-  ((void) x);
-  ((void) y_0);
-  ((void) y_1);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  struct face *face = FACE_FROM_ID_OR_NULL (f, VERTICAL_BORDER_FACE_ID);
+  unsigned long color = face ? face->foreground : FRAME_FOREGROUND_PIXEL (f);
+  if (y_1 > y_0)
+    gpui_emit_fill_rect (f, x, y_0, 1, y_1 - y_0, color, NULL);
 }
 
 static void
 gpui_draw_window_divider (struct window *w, int x_0, int x_1,
 			  int y_0, int y_1)
 {
-  ((void) w);
-  ((void) x_0);
-  ((void) x_1);
-  ((void) y_0);
-  ((void) y_1);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  struct face *face = FACE_FROM_ID_OR_NULL (f, WINDOW_DIVIDER_FACE_ID);
+  struct face *face_first
+    = FACE_FROM_ID_OR_NULL (f, WINDOW_DIVIDER_FIRST_PIXEL_FACE_ID);
+  struct face *face_last
+    = FACE_FROM_ID_OR_NULL (f, WINDOW_DIVIDER_LAST_PIXEL_FACE_ID);
+  unsigned long color = face ? face->foreground : FRAME_FOREGROUND_PIXEL (f);
+  unsigned long color_first
+    = face_first ? face_first->foreground : FRAME_FOREGROUND_PIXEL (f);
+  unsigned long color_last
+    = face_last ? face_last->foreground : FRAME_FOREGROUND_PIXEL (f);
+  int dx = x_1 - x_0;
+  int dy = y_1 - y_0;
+  if (dx <= 0 || dy <= 0)
+    return;
+
+  if (dy > dx && dx >= 3)
+    {
+      gpui_emit_fill_rect (f, x_0, y_0, 1, dy, color_first, NULL);
+      gpui_emit_fill_rect (f, x_0 + 1, y_0, dx - 2, dy, color, NULL);
+      gpui_emit_fill_rect (f, x_1 - 1, y_0, 1, dy, color_last, NULL);
+    }
+  else if (dx > dy && dy >= 3)
+    {
+      gpui_emit_fill_rect (f, x_0, y_0, dx, 1, color_first, NULL);
+      gpui_emit_fill_rect (f, x_0, y_0 + 1, dx, dy - 2, color, NULL);
+      gpui_emit_fill_rect (f, x_0, y_1 - 1, dx, 1, color_last, NULL);
+    }
+  else
+    gpui_emit_fill_rect (f, x_0, y_0, dx, dy, color, NULL);
 }
 
 static void
@@ -868,6 +1767,8 @@ gpui_free_frame_resources (struct frame *f)
   if (FRAME_GPUI_WINDOW (f))
     gpui_rust_destroy_window (FRAME_GPUI_WINDOW (f));
 
+  xfree (FRAME_OUTPUT_DATA (f)->pending_ops);
+  xfree (FRAME_OUTPUT_DATA (f)->pending_text);
   xfree (FRAME_OUTPUT_DATA (f));
   FRAME_OUTPUT_DATA (f) = NULL;
 
@@ -995,7 +1896,7 @@ static struct redisplay_interface gpui_redisplay_interface =
     gpui_draw_fringe_bitmap,
     gpui_define_fringe_bitmap,
     gpui_destroy_fringe_bitmap,
-    NULL, /* compute_glyph_string_overhangs */
+    gpui_compute_glyph_string_overhangs,
     gpui_draw_glyph_string,
     gpui_define_frame_cursor,
     gpui_clear_frame_area,
@@ -1103,6 +2004,11 @@ gpui_term_init (void)
 void
 syms_of_gpuiterm (void)
 {
+  DEFSYM (Qx_use_underline_position_properties,
+	  "x-use-underline-position-properties");
+  DEFSYM (Qx_underline_at_descent_line,
+	  "x-underline-at-descent-line");
+
   DEFVAR_BOOL ("x-use-underline-position-properties",
 	       x_use_underline_position_properties,
      doc: /* SKIP: real doc in xterm.c.  */);

@@ -139,6 +139,9 @@ gpui_set_cursor_color (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
     signal_error ("Undefined color", arg);
 
   FRAME_CURSOR_COLOR (f) = color;
+
+  if (FRAME_GPUI_WINDOW (f) && FRAME_VISIBLE_P (f))
+    gui_update_cursor (f, true);
 }
 
 static void

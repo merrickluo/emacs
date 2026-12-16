@@ -19,8 +19,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #ifndef _GPUI_TERM_H_
 #define _GPUI_TERM_H_
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
+#include "gpui_ffi.h"
 #include "gpuigui.h"
 #include "frame.h"
 #include "character.h"
@@ -145,6 +148,17 @@ struct gpui_output
   bool_bf hourglass_p : 1;
 
   struct font *font;
+
+  /* Per-frame scene staging buffer committed at update_end / flush.  */
+  struct gpui_draw_op *pending_ops;
+  size_t pending_ops_count;
+  size_t pending_ops_cap;
+  uint8_t *pending_text;
+  size_t pending_text_len;
+  size_t pending_text_cap;
+  bool pending_clear;
+  bool pending_dirty;
+  int update_depth;
 };
 
 struct x_output
@@ -218,5 +232,8 @@ extern void gpui_free_frame_resources (struct frame *f);
 extern void syms_of_gpuiterm (void);
 extern void syms_of_gpuifns (void);
 extern void syms_of_gpuifont (void);
+extern uint32_t gpuifont_get_handle (struct font *font);
+extern int gpui_draw_glyphs_text (struct glyph_string *s, int from, int to,
+				  int x, int y, bool with_background);
 
 #endif /* _GPUI_TERM_H_ */
