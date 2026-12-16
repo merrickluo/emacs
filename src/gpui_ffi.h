@@ -33,7 +33,32 @@ enum gpui_event_kind
   GPUI_EVENT_KEY = 1,
   GPUI_EVENT_RESIZE = 2,
   GPUI_EVENT_CLOSE = 3,
-  GPUI_EVENT_FOCUS = 4
+  GPUI_EVENT_FOCUS = 4,
+  GPUI_EVENT_MOUSE_BUTTON = 5,
+  GPUI_EVENT_MOUSE_MOVE = 6,
+  GPUI_EVENT_MOUSE_EXIT = 7,
+  GPUI_EVENT_SCROLL = 8,
+  GPUI_EVENT_TOUCH_END = 9,
+  GPUI_EVENT_SCALE_CHANGED = 10
+};
+
+enum gpui_cursor_style
+{
+  GPUI_CURSOR_DEFAULT = 0,
+  GPUI_CURSOR_TEXT = 1,
+  GPUI_CURSOR_HAND = 2,
+  GPUI_CURSOR_WAIT = 3,
+  GPUI_CURSOR_H_RESIZE = 4,
+  GPUI_CURSOR_V_RESIZE = 5,
+  GPUI_CURSOR_LEFT_EDGE = 6,
+  GPUI_CURSOR_RIGHT_EDGE = 7,
+  GPUI_CURSOR_TOP_EDGE = 8,
+  GPUI_CURSOR_BOTTOM_EDGE = 9,
+  GPUI_CURSOR_TOP_LEFT = 10,
+  GPUI_CURSOR_TOP_RIGHT = 11,
+  GPUI_CURSOR_BOTTOM_LEFT = 12,
+  GPUI_CURSOR_BOTTOM_RIGHT = 13,
+  GPUI_CURSOR_HIDDEN = 14
 };
 
 enum gpui_modifier_mask
@@ -47,15 +72,34 @@ enum gpui_modifier_mask
 struct gpui_event
 {
   uint32_t kind;
-  uint32_t code;
+  uint32_t code;          /* key code, or 1-based mouse button (1..5) */
   uint32_t modifiers;
   uint8_t is_non_ascii;
-  uint8_t focused;
-  uint16_t _pad;
+  uint8_t focused;        /* focus state, or 1=pressed / 0=released */
+  uint8_t scroll_precise; /* 1 = pixel delta, 0 = line delta */
+  uint8_t _pad;
   uint64_t window_id;
+  int32_t width;          /* resize width, or mouse x (logical px) */
+  int32_t height;         /* resize height, or mouse y (logical px) */
+  double delta_x;         /* scroll delta X, or scale_factor on SCALE_CHANGED */
+  double delta_y;         /* scroll delta Y */
+  uint64_t timestamp_ms;
+};
+
+struct gpui_monitor_info
+{
+  int32_t x;
+  int32_t y;
   int32_t width;
   int32_t height;
-  uint64_t timestamp_ms;
+  int32_t work_x;
+  int32_t work_y;
+  int32_t work_width;
+  int32_t work_height;
+  double scale_factor;
+  uint8_t is_primary;
+  uint8_t _pad[7];
+  char name[64];
 };
 
 struct gpui_font_metrics
@@ -129,6 +173,11 @@ extern void gpui_rust_set_window_bg (uint64_t window_id, uint32_t bg_rgb);
 extern void gpui_rust_resize_window (uint64_t window_id,
                                      int32_t width, int32_t height);
 extern void gpui_rust_focus_window (uint64_t window_id);
+extern void gpui_rust_set_window_cursor (uint64_t window_id,
+                                         uint32_t cursor_style);
+extern double gpui_rust_get_window_scale_factor (uint64_t window_id);
+extern size_t gpui_rust_get_monitors (struct gpui_monitor_info *out_monitors,
+                                      size_t max_count);
 extern bool gpui_rust_poll_event (struct gpui_event *out_event);
 extern void gpui_rust_get_screen_size (int32_t *out_width, int32_t *out_height);
 extern void gpui_rust_shutdown (void);

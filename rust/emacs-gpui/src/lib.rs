@@ -10,9 +10,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, ParentElement, QuitMode, Render, Styled, Subscription, TextSystem,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, px, rgb, size,
+    App, AppContext, AsyncApp, Bounds, Context, CursorStyle, DisplayId, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
+    Point, QuitMode, Render, ScrollDelta, ScrollEvent, Styled, Subscription, TextSystem,
+    TitlebarOptions, TouchPhase, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div,
+    px, rgb, size,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
@@ -26,6 +29,28 @@ pub const GPUI_EVENT_KEY: u32 = 1;
 pub const GPUI_EVENT_RESIZE: u32 = 2;
 pub const GPUI_EVENT_CLOSE: u32 = 3;
 pub const GPUI_EVENT_FOCUS: u32 = 4;
+pub const GPUI_EVENT_MOUSE_BUTTON: u32 = 5;
+pub const GPUI_EVENT_MOUSE_MOVE: u32 = 6;
+pub const GPUI_EVENT_MOUSE_EXIT: u32 = 7;
+pub const GPUI_EVENT_SCROLL: u32 = 8;
+pub const GPUI_EVENT_TOUCH_END: u32 = 9;
+pub const GPUI_EVENT_SCALE_CHANGED: u32 = 10;
+
+pub const GPUI_CURSOR_DEFAULT: u32 = 0;
+pub const GPUI_CURSOR_TEXT: u32 = 1;
+pub const GPUI_CURSOR_HAND: u32 = 2;
+pub const GPUI_CURSOR_WAIT: u32 = 3;
+pub const GPUI_CURSOR_H_RESIZE: u32 = 4;
+pub const GPUI_CURSOR_V_RESIZE: u32 = 5;
+pub const GPUI_CURSOR_LEFT_EDGE: u32 = 6;
+pub const GPUI_CURSOR_RIGHT_EDGE: u32 = 7;
+pub const GPUI_CURSOR_TOP_EDGE: u32 = 8;
+pub const GPUI_CURSOR_BOTTOM_EDGE: u32 = 9;
+pub const GPUI_CURSOR_TOP_LEFT: u32 = 10;
+pub const GPUI_CURSOR_TOP_RIGHT: u32 = 11;
+pub const GPUI_CURSOR_BOTTOM_LEFT: u32 = 12;
+pub const GPUI_CURSOR_BOTTOM_RIGHT: u32 = 13;
+pub const GPUI_CURSOR_HIDDEN: u32 = 14;
 
 pub const GPUI_MOD_SHIFT: u32 = 1 << 0;
 pub const GPUI_MOD_CTRL: u32 = 1 << 1;
@@ -33,18 +58,63 @@ pub const GPUI_MOD_META: u32 = 1 << 2;
 pub const GPUI_MOD_SUPER: u32 = 1 << 3;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GpuiEvent {
     pub kind: u32,
     pub code: u32,
     pub modifiers: u32,
     pub is_non_ascii: u8,
     pub focused: u8,
-    pub _pad: u16,
+    pub scroll_precise: u8,
+    pub _pad: u8,
     pub window_id: u64,
     pub width: i32,
     pub height: i32,
+    pub delta_x: f64,
+    pub delta_y: f64,
     pub timestamp_ms: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuiMonitorInfo {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_width: i32,
+    pub work_height: i32,
+    pub scale_factor: f64,
+    pub is_primary: u8,
+    pub _pad: [u8; 7],
+    pub name: [c_char; 64],
+}
+
+impl Default for GpuiMonitorInfo {
+    fn default() -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            work_x: 0,
+            work_y: 0,
+            work_width: 0,
+            work_height: 0,
+            scale_factor: 1.0,
+            is_primary: 0,
+            _pad: [0; 7],
+            name: [0; 64],
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedMonitor {
+    id: DisplayId,
+    info: GpuiMonitorInfo,
 }
 
 enum GpuiCommand {
@@ -74,6 +144,10 @@ enum GpuiCommand {
     FocusWindow {
         window_id: u64,
     },
+    SetCursor {
+        window_id: u64,
+        cursor_style: u32,
+    },
     CommitScene {
         window_id: u64,
         clear_all: bool,
@@ -93,6 +167,8 @@ struct RuntimeState {
     next_window_id: AtomicU64,
     screen_width: AtomicI32,
     screen_height: AtomicI32,
+    window_scales: Mutex<HashMap<u64, f64>>,
+    monitors: Mutex<Vec<CachedMonitor>>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
     fonts: Mutex<FontRegistry>,
@@ -121,6 +197,8 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         next_window_id: AtomicU64::new(1),
         screen_width: AtomicI32::new(1920),
         screen_height: AtomicI32::new(1080),
+        window_scales: Mutex::new(HashMap::new()),
+        monitors: Mutex::new(Vec::new()),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
         fonts: Mutex::new(FontRegistry::new()),
@@ -179,23 +257,179 @@ fn drain_event_fd(fd: RawFd) {
     }
 }
 
+fn px_coord(p: Point<Pixels>) -> (i32, i32) {
+    (f32::from(p.x).round() as i32, f32::from(p.y).round() as i32)
+}
+
+fn modifiers_to_bits(mods: &Modifiers) -> u32 {
+    let mut bits = 0;
+    if mods.shift {
+        bits |= GPUI_MOD_SHIFT;
+    }
+    if mods.control {
+        bits |= GPUI_MOD_CTRL;
+    }
+    if mods.alt {
+        bits |= GPUI_MOD_META;
+    }
+    if mods.platform {
+        bits |= GPUI_MOD_SUPER;
+    }
+    bits
+}
+
+fn mouse_button_to_emacs(btn: MouseButton) -> u32 {
+    match btn {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+        MouseButton::Navigate(NavigationDirection::Back) => 4,
+        MouseButton::Navigate(NavigationDirection::Forward) => 5,
+    }
+}
+
+fn cursor_style_from_ffi(code: u32) -> CursorStyle {
+    match code {
+        GPUI_CURSOR_TEXT => CursorStyle::IBeam,
+        GPUI_CURSOR_HAND => CursorStyle::PointingHand,
+        GPUI_CURSOR_WAIT => CursorStyle::Arrow,
+        GPUI_CURSOR_H_RESIZE => CursorStyle::ResizeLeftRight,
+        GPUI_CURSOR_V_RESIZE => CursorStyle::ResizeUpDown,
+        GPUI_CURSOR_LEFT_EDGE => CursorStyle::ResizeLeft,
+        GPUI_CURSOR_RIGHT_EDGE => CursorStyle::ResizeRight,
+        GPUI_CURSOR_TOP_EDGE => CursorStyle::ResizeUp,
+        GPUI_CURSOR_BOTTOM_EDGE => CursorStyle::ResizeDown,
+        GPUI_CURSOR_TOP_LEFT | GPUI_CURSOR_BOTTOM_RIGHT => CursorStyle::ResizeUpLeftDownRight,
+        GPUI_CURSOR_TOP_RIGHT | GPUI_CURSOR_BOTTOM_LEFT => CursorStyle::ResizeUpRightDownLeft,
+        GPUI_CURSOR_HIDDEN | GPUI_CURSOR_DEFAULT | _ => CursorStyle::Arrow,
+    }
+}
+
+fn refresh_monitors(cx: &App) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let primary_id = cx.primary_display().map(|d| d.id());
+    if let Some(primary) = cx.primary_display() {
+        let b = primary.bounds();
+        let w = f32::from(b.size.width).round() as i32;
+        let h = f32::from(b.size.height).round() as i32;
+        if w > 0 && h > 0 {
+            rt.screen_width.store(w, Ordering::Relaxed);
+            rt.screen_height.store(h, Ordering::Relaxed);
+        }
+    }
+
+    let prev_scales: HashMap<DisplayId, f64> = rt
+        .monitors
+        .lock()
+        .ok()
+        .map(|list| list.iter().map(|m| (m.id, m.info.scale_factor)).collect())
+        .unwrap_or_default();
+
+    let displays = cx.displays();
+    let mut cached = Vec::with_capacity(displays.len());
+    for (idx, disp) in displays.into_iter().enumerate() {
+        let id = disp.id();
+        let bounds = disp.bounds();
+        let work = disp.visible_bounds();
+        let mut info = GpuiMonitorInfo {
+            x: f32::from(bounds.origin.x).round() as i32,
+            y: f32::from(bounds.origin.y).round() as i32,
+            width: f32::from(bounds.size.width).round() as i32,
+            height: f32::from(bounds.size.height).round() as i32,
+            work_x: f32::from(work.origin.x).round() as i32,
+            work_y: f32::from(work.origin.y).round() as i32,
+            work_width: f32::from(work.size.width).round() as i32,
+            work_height: f32::from(work.size.height).round() as i32,
+            scale_factor: prev_scales.get(&id).copied().unwrap_or(1.0),
+            is_primary: u8::from(primary_id == Some(id)),
+            ..Default::default()
+        };
+        let label = format!("GPUI-{idx}");
+        for (dst, &byte) in info.name.iter_mut().zip(label.as_bytes().iter()) {
+            *dst = byte as c_char;
+        }
+        cached.push(CachedMonitor { id, info });
+    }
+
+    if let Ok(mut list) = rt.monitors.lock() {
+        *list = cached;
+    }
+}
+
+fn update_window_scale(window_id: u64, window: &Window, cx: &App) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let sf = f64::from(window.scale_factor()).max(0.5);
+    if let Ok(mut map) = rt.window_scales.lock() {
+        map.insert(window_id, sf);
+    }
+    if let Some(disp) = window.display(cx) {
+        let id = disp.id();
+        if let Ok(mut list) = rt.monitors.lock() {
+            for mon in list.iter_mut() {
+                if mon.id == id {
+                    mon.info.scale_factor = sf;
+                }
+            }
+        }
+    }
+}
+
 struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
+    cursor_style: CursorStyle,
+    last_scale_factor: f32,
     focus_handle: FocusHandle,
     scene: WindowScene,
     _subscriptions: Vec<Subscription>,
 }
 
+fn push_mouse_button_event(
+    window_id: u64,
+    button: MouseButton,
+    position: Point<Pixels>,
+    modifiers: &Modifiers,
+    pressed: bool,
+) {
+    let (x, y) = px_coord(position);
+    push_event(GpuiEvent {
+        kind: GPUI_EVENT_MOUSE_BUTTON,
+        code: mouse_button_to_emacs(button),
+        modifiers: modifiers_to_bits(modifiers),
+        focused: u8::from(pressed),
+        window_id,
+        width: x,
+        height: y,
+        ..Default::default()
+    });
+}
+
 impl Render for EmacsWindowView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = self.window_id;
         let ops = self.scene.ops.clone();
-        div()
+        let sf = window.scale_factor();
+        if (sf - self.last_scale_factor).abs() > 0.001 {
+            self.last_scale_factor = sf;
+            update_window_scale(window_id, window, cx);
+            push_event(GpuiEvent {
+                kind: GPUI_EVENT_SCALE_CHANGED,
+                window_id,
+                delta_x: f64::from(sf),
+                ..Default::default()
+            });
+        }
+
+        let mut root = div()
             .id(("emacs-gpui-frame", window_id))
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(self.bg_rgb))
+            .cursor(self.cursor_style)
             .child(
                 canvas(
                     |_, _, _| (),
@@ -205,7 +439,7 @@ impl Render for EmacsWindowView {
                 )
                 .size_full(),
             )
-            .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _window, _cx| {
+            .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
                 if let Some((code, modifiers, is_non_ascii)) = translate_keystroke(&event.keystroke)
                 {
                     push_event(GpuiEvent {
@@ -216,26 +450,109 @@ impl Render for EmacsWindowView {
                         window_id,
                         ..Default::default()
                     });
+                    cx.stop_propagation();
                 }
             }))
+            .on_any_mouse_down(cx.listener(move |_this, event: &MouseDownEvent, _window, _cx| {
+                push_mouse_button_event(
+                    window_id,
+                    event.button,
+                    event.position,
+                    &event.modifiers,
+                    true,
+                );
+            }))
+            .on_mouse_move(cx.listener(move |_this, event: &MouseMoveEvent, _window, _cx| {
+                let (x, y) = px_coord(event.position);
+                push_event(GpuiEvent {
+                    kind: GPUI_EVENT_MOUSE_MOVE,
+                    modifiers: modifiers_to_bits(&event.modifiers),
+                    window_id,
+                    width: x,
+                    height: y,
+                    ..Default::default()
+                });
+            }))
+            .on_mouse_exit(cx.listener(move |_this, _event, _window, _cx| {
+                push_event(GpuiEvent {
+                    kind: GPUI_EVENT_MOUSE_EXIT,
+                    window_id,
+                    ..Default::default()
+                });
+            }))
+            .on_scroll(cx.listener(move |_this, event: &ScrollEvent, _window, _cx| {
+                let (x, y) = px_coord(event.position);
+                let (scroll_precise, dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(p) => {
+                        (1u8, f64::from(f32::from(p.x)), f64::from(f32::from(p.y)))
+                    }
+                    ScrollDelta::Lines(l) => (0u8, f64::from(l.x), f64::from(l.y)),
+                };
+                if dx != 0.0 || dy != 0.0 {
+                    push_event(GpuiEvent {
+                        kind: GPUI_EVENT_SCROLL,
+                        modifiers: modifiers_to_bits(&event.modifiers),
+                        scroll_precise,
+                        window_id,
+                        width: x,
+                        height: y,
+                        delta_x: dx,
+                        delta_y: dy,
+                        ..Default::default()
+                    });
+                }
+                if event.touch_phase == TouchPhase::Ended {
+                    push_event(GpuiEvent {
+                        kind: GPUI_EVENT_TOUCH_END,
+                        window_id,
+                        width: x,
+                        height: y,
+                        ..Default::default()
+                    });
+                }
+            }));
+
+        for button in [
+            MouseButton::Left,
+            MouseButton::Middle,
+            MouseButton::Right,
+            MouseButton::Navigate(NavigationDirection::Back),
+            MouseButton::Navigate(NavigationDirection::Forward),
+        ] {
+            root = root.on_mouse_up(
+                button,
+                cx.listener(move |_this, event: &MouseUpEvent, _window, _cx| {
+                    push_mouse_button_event(
+                        window_id,
+                        event.button,
+                        event.position,
+                        &event.modifiers,
+                        false,
+                    );
+                }),
+            );
+        }
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            root = root.on_mouse_up_out(
+                button,
+                cx.listener(move |_this, event: &MouseUpEvent, _window, _cx| {
+                    push_mouse_button_event(
+                        window_id,
+                        event.button,
+                        event.position,
+                        &event.modifiers,
+                        false,
+                    );
+                }),
+            );
+        }
+
+        root
     }
 }
 
 fn modifier_bits(keystroke: &Keystroke) -> u32 {
-    let mut mods = 0;
-    if keystroke.modifiers.shift {
-        mods |= GPUI_MOD_SHIFT;
-    }
-    if keystroke.modifiers.control {
-        mods |= GPUI_MOD_CTRL;
-    }
-    if keystroke.modifiers.alt {
-        mods |= GPUI_MOD_META;
-    }
-    if keystroke.modifiers.platform {
-        mods |= GPUI_MOD_SUPER;
-    }
-    mods
+    modifiers_to_bits(&keystroke.modifiers)
 }
 
 fn named_keysym(name: &str) -> Option<u32> {
@@ -374,11 +691,24 @@ async fn handle_commands(
 
                             let focus_handle = cx.focus_handle();
                             window.focus(&focus_handle, cx);
+                            let initial_sf = window.scale_factor();
+                            update_window_scale(window_id, window, cx);
+                            refresh_monitors(cx);
+                            if (initial_sf - 1.0).abs() > 0.001 {
+                                push_event(GpuiEvent {
+                                    kind: GPUI_EVENT_SCALE_CHANGED,
+                                    window_id,
+                                    delta_x: f64::from(initial_sf),
+                                    ..Default::default()
+                                });
+                            }
 
                             cx.new(|cx| {
                                 let bounds_sub = cx.observe_window_bounds(
                                     window,
-                                    move |_view, window, _cx| {
+                                    move |_view, window, cx| {
+                                        update_window_scale(window_id, window, cx);
+                                        refresh_monitors(cx);
                                         let sz = window.viewport_size();
                                         let w = f32::from(sz.width).round() as i32;
                                         let h = f32::from(sz.height).round() as i32;
@@ -408,6 +738,8 @@ async fn handle_commands(
                                 EmacsWindowView {
                                     window_id,
                                     bg_rgb,
+                                    cursor_style: CursorStyle::Arrow,
+                                    last_scale_factor: initial_sf,
                                     focus_handle,
                                     scene: WindowScene::default(),
                                     _subscriptions: vec![bounds_sub, active_sub],
@@ -430,6 +762,11 @@ async fn handle_commands(
                 }
             }
             GpuiCommand::DestroyWindow { window_id } => {
+                if let Some(rt) = runtime()
+                    && let Ok(mut scales) = rt.window_scales.lock()
+                {
+                    scales.remove(&window_id);
+                }
                 if let Some(handle) = windows.remove(&window_id) {
                     let _ = handle.update(cx, |_, window, _| {
                         window.remove_window();
@@ -473,6 +810,20 @@ async fn handle_commands(
                     });
                 }
             }
+            GpuiCommand::SetCursor {
+                window_id,
+                cursor_style,
+            } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let style = cursor_style_from_ffi(cursor_style);
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if view.cursor_style != style {
+                            view.cursor_style = style;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
             GpuiCommand::CommitScene {
                 window_id,
                 clear_all,
@@ -511,10 +862,10 @@ fn cstr_to_string(ptr: *const c_char, fallback: &str) -> String {
         .into_owned()
 }
 
-/// Minimal ABI version symbol for Phase 0-2 verification.
+/// Minimal ABI version symbol for Phase 0-3 verification.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_abi_version() -> u32 {
-    2
+    3
 }
 
 /// Initialize the GPUI IPC channel and eventfd. Returns the non-blocking
@@ -538,15 +889,7 @@ pub extern "C" fn gpui_rust_run_app() {
         .with_quit_mode(QuitMode::Explicit)
         .run(|cx: &mut App| {
             let _ = rt.text_system.set(cx.text_system().clone());
-            if let Some(display) = cx.primary_display() {
-                let b = display.bounds();
-                let w = f32::from(b.size.width).round() as i32;
-                let h = f32::from(b.size.height).round() as i32;
-                if w > 0 && h > 0 {
-                    rt.screen_width.store(w, Ordering::Relaxed);
-                    rt.screen_height.store(h, Ordering::Relaxed);
-                }
-            }
+            refresh_monitors(cx);
 
             let cmd_rx = rt.cmd_rx.lock().ok().and_then(|mut guard| guard.take());
             if let Some(rx) = cmd_rx {
@@ -665,6 +1008,72 @@ pub extern "C" fn gpui_rust_focus_window(window_id: u64) {
             .cmd_tx
             .send_blocking(GpuiCommand::FocusWindow { window_id });
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_cursor(window_id: u64, cursor_style: u32) {
+    if let Some(rt) = runtime() {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetCursor {
+            window_id,
+            cursor_style,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_get_window_scale_factor(window_id: u64) -> f64 {
+    let Some(rt) = runtime() else {
+        return 1.0;
+    };
+    rt.window_scales
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&window_id).copied())
+        .unwrap_or(1.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_get_monitors(
+    out_monitors: *mut GpuiMonitorInfo,
+    max_count: usize,
+) -> usize {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let mut list: Vec<GpuiMonitorInfo> = rt
+        .monitors
+        .lock()
+        .ok()
+        .map(|cached| cached.iter().map(|m| m.info).collect())
+        .unwrap_or_default();
+
+    if list.is_empty() {
+        let w = rt.screen_width.load(Ordering::Relaxed).max(640);
+        let h = rt.screen_height.load(Ordering::Relaxed).max(480);
+        let mut fallback = GpuiMonitorInfo {
+            width: w,
+            height: h,
+            work_width: w,
+            work_height: h,
+            scale_factor: 1.0,
+            is_primary: 1,
+            ..Default::default()
+        };
+        for (dst, &byte) in fallback.name.iter_mut().zip(b"GPUI-0".iter()) {
+            *dst = byte as c_char;
+        }
+        list.push(fallback);
+    }
+
+    if out_monitors.is_null() || max_count == 0 {
+        return list.len();
+    }
+
+    let copy_count = list.len().min(max_count);
+    unsafe {
+        std::ptr::copy_nonoverlapping(list.as_ptr(), out_monitors, copy_count);
+    }
+    copy_count
 }
 
 /// Pop the next pending event into `out_event`. Returns `false` and drains the
@@ -993,7 +1402,52 @@ mod tests {
 
     #[test]
     fn abi_version_is_positive() {
-        assert_eq!(gpui_abi_version(), 2);
+        assert_eq!(gpui_abi_version(), 3);
+    }
+
+    #[test]
+    fn maps_mouse_buttons_and_cursor_styles() {
+        assert_eq!(mouse_button_to_emacs(MouseButton::Left), 1);
+        assert_eq!(mouse_button_to_emacs(MouseButton::Middle), 2);
+        assert_eq!(mouse_button_to_emacs(MouseButton::Right), 3);
+        assert_eq!(
+            mouse_button_to_emacs(MouseButton::Navigate(NavigationDirection::Back)),
+            4
+        );
+        assert_eq!(
+            mouse_button_to_emacs(MouseButton::Navigate(NavigationDirection::Forward)),
+            5
+        );
+
+        let mods = Modifiers {
+            control: true,
+            alt: true,
+            shift: true,
+            platform: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            modifiers_to_bits(&mods),
+            GPUI_MOD_CTRL | GPUI_MOD_META | GPUI_MOD_SHIFT
+        );
+
+        assert_eq!(cursor_style_from_ffi(GPUI_CURSOR_TEXT), CursorStyle::IBeam);
+        assert_eq!(
+            cursor_style_from_ffi(GPUI_CURSOR_HAND),
+            CursorStyle::PointingHand
+        );
+        assert_eq!(
+            cursor_style_from_ffi(GPUI_CURSOR_H_RESIZE),
+            CursorStyle::ResizeLeftRight
+        );
+        assert_eq!(
+            cursor_style_from_ffi(GPUI_CURSOR_V_RESIZE),
+            CursorStyle::ResizeUpDown
+        );
+        assert_eq!(
+            cursor_style_from_ffi(GPUI_CURSOR_DEFAULT),
+            CursorStyle::Arrow
+        );
     }
 
     #[test]
