@@ -310,6 +310,18 @@ extern bool gpui_rust_clipboard_set (bool primary,
 extern ptrdiff_t gpui_rust_clipboard_get (bool primary,
                                           uint8_t *out_buf,
                                           size_t cap);
+struct gpui_frame_stats
+{
+  uint64_t frames_painted;
+  uint64_t last_paint_us;
+  uint64_t avg_paint_us;
+  uint64_t last_op_count;
+  uint64_t fill_batches_merged;
+  uint64_t glyph_cache_hits;
+  uint64_t glyph_cache_misses;
+  uint64_t glyph_cache_entries;
+};
+
 extern int32_t gpui_rust_show_popup_menu (uint64_t window_id,
                                           int32_t x, int32_t y,
                                           const char *title,
@@ -320,6 +332,7 @@ extern int32_t gpui_rust_show_dialog (uint64_t window_id,
                                       const char *message,
                                       const struct gpui_menu_item *buttons,
                                       size_t count);
+extern bool gpui_rust_get_frame_stats (struct gpui_frame_stats *out);
 
 #ifdef __cplusplus
 }

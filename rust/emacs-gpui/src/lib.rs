@@ -1,12 +1,14 @@
 mod fonts;
 mod scene;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -25,8 +27,8 @@ use gpui::{
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
 use scene::{
     ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_FRINGE, GPUI_OP_IMAGE,
-    GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE, GpuiDrawOp, SceneOp, WindowScene,
-    paint_scene_offset, sanitize_line_text,
+    GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE, GlyphRunCache, GpuiDrawOp, SceneOp,
+    WindowScene, paint_scene_offset, sanitize_line_text,
 };
 
 pub const GPUI_EVENT_NONE: u32 = 0;
@@ -573,6 +575,42 @@ enum GpuiCommand {
     Shutdown,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuiFrameStats {
+    pub frames_painted: u64,
+    pub last_paint_us: u64,
+    pub avg_paint_us: u64,
+    pub last_op_count: u64,
+    pub fill_batches_merged: u64,
+    pub glyph_cache_hits: u64,
+    pub glyph_cache_misses: u64,
+    pub glyph_cache_entries: u64,
+}
+
+#[derive(Default)]
+struct FrameStatsTracker {
+    stats: GpuiFrameStats,
+    total_paint_us: u64,
+}
+
+impl FrameStatsTracker {
+    fn record_merge(&mut self, merged: u64) {
+        self.stats.fill_batches_merged = self.stats.fill_batches_merged.saturating_add(merged);
+    }
+
+    fn record_paint(&mut self, elapsed_us: u64, op_count: u64, cache_stats: (u64, u64, u64)) {
+        self.stats.frames_painted = self.stats.frames_painted.saturating_add(1);
+        self.stats.last_paint_us = elapsed_us;
+        self.total_paint_us = self.total_paint_us.saturating_add(elapsed_us);
+        self.stats.avg_paint_us = self.total_paint_us / self.stats.frames_painted.max(1);
+        self.stats.last_op_count = op_count;
+        self.stats.glyph_cache_hits = cache_stats.0;
+        self.stats.glyph_cache_misses = cache_stats.1;
+        self.stats.glyph_cache_entries = cache_stats.2;
+    }
+}
+
 struct RuntimeState {
     event_fd: RawFd,
     events: Mutex<VecDeque<GpuiEvent>>,
@@ -592,6 +630,7 @@ struct RuntimeState {
     event_texts: Mutex<HashMap<u32, String>>,
     clipboard_cache: Mutex<Option<String>>,
     primary_cache: Mutex<Option<String>>,
+    frame_stats: Mutex<FrameStatsTracker>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
     fonts: Mutex<FontRegistry>,
@@ -629,6 +668,7 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         event_texts: Mutex::new(HashMap::new()),
         clipboard_cache: Mutex::new(None),
         primary_cache: Mutex::new(None),
+        frame_stats: Mutex::new(FrameStatsTracker::default()),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
         fonts: Mutex::new(FontRegistry::new()),
@@ -944,6 +984,7 @@ struct EmacsWindowView {
     ime_cursor_rect: Bounds<Pixels>,
     focus_handle: FocusHandle,
     scene: WindowScene,
+    glyph_cache: Rc<RefCell<GlyphRunCache>>,
     child_frames: Vec<ChildFrameState>,
     scroll_bars: Vec<ScrollBarState>,
     hovered_scroll_bar: Option<u32>,
@@ -1551,6 +1592,7 @@ impl Render for EmacsWindowView {
 
         let input_focus = self.focus_handle.clone();
         let entity = cx.entity().clone();
+        let glyph_cache = self.glyph_cache.clone();
         let effective_cursor = self.hovered_child_cursor.unwrap_or(self.cursor_style);
 
         let mut root = div()
@@ -1563,12 +1605,15 @@ impl Render for EmacsWindowView {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
+                        let paint_start = Instant::now();
                         window.handle_input(
                             &input_focus,
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
-                        paint_scene_offset(&ops, 0, 0, None, window);
+                        let mut cache = glyph_cache.borrow_mut();
+                        let mut total_ops = ops.len() as u64;
+                        paint_scene_offset(&ops, 0, 0, None, &mut cache, window);
                         paint_scroll_bars(
                             &top_scroll_bars,
                             0,
@@ -1580,6 +1625,7 @@ impl Render for EmacsWindowView {
                         for (cx_pos, cy_pos, cw, ch, cbg, cborder_rgb, cborder_w, cops, csbs) in
                             &child_snapshots
                         {
+                            total_ops = total_ops.saturating_add(cops.len() as u64);
                             let child_bounds = Bounds::new(
                                 point(px(*cx_pos as f32), px(*cy_pos as f32)),
                                 size(px(*cw as f32), px(*ch as f32)),
@@ -1595,6 +1641,7 @@ impl Render for EmacsWindowView {
                                     w: *cw,
                                     h: *ch,
                                 }),
+                                &mut cache,
                                 window,
                             );
                             paint_scroll_bars(
@@ -1615,6 +1662,15 @@ impl Render for EmacsWindowView {
                                     BorderStyle::Solid,
                                 ));
                             }
+                        }
+                        if let Some(rt) = runtime()
+                            && let Ok(mut tracker) = rt.frame_stats.lock()
+                        {
+                            tracker.record_paint(
+                                paint_start.elapsed().as_micros() as u64,
+                                total_ops,
+                                cache.stats(),
+                            );
                         }
                     },
                 )
@@ -2332,6 +2388,7 @@ async fn handle_commands(
                                     ),
                                     focus_handle,
                                     scene: WindowScene::default(),
+                                    glyph_cache: Rc::new(RefCell::new(GlyphRunCache::default())),
                                     child_frames: Vec::new(),
                                     scroll_bars: Vec::new(),
                                     hovered_scroll_bar: None,
@@ -2684,7 +2741,13 @@ async fn handle_commands(
                         if clear_all {
                             view.bg_rgb = clear_bg_rgb;
                         }
-                        view.scene.apply_commit(clear_all, ops);
+                        let merged = view.scene.apply_commit(clear_all, ops);
+                        if merged > 0
+                            && let Some(rt) = runtime()
+                            && let Ok(mut tracker) = rt.frame_stats.lock()
+                        {
+                            tracker.record_merge(merged);
+                        }
                         cx.notify();
                     });
                 } else if let Some(&top_id) = child_to_parent.get(&window_id)
@@ -2697,7 +2760,13 @@ async fn handle_commands(
                             if clear_all {
                                 child.bg_rgb = clear_bg_rgb;
                             }
-                            child.scene.apply_commit(clear_all, ops);
+                            let merged = child.scene.apply_commit(clear_all, ops);
+                            if merged > 0
+                                && let Some(rt) = runtime()
+                                && let Ok(mut tracker) = rt.frame_stats.lock()
+                            {
+                                tracker.record_merge(merged);
+                            }
                             cx.notify();
                         }
                     });
@@ -3317,6 +3386,23 @@ pub extern "C" fn gpui_rust_show_dialog(
         return -1;
     }
     wait_modal_reply(&reply)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_get_frame_stats(out: *mut GpuiFrameStats) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let Ok(tracker) = rt.frame_stats.lock() else {
+        return false;
+    };
+    unsafe {
+        *out = tracker.stats;
+    }
+    true
 }
 
 #[unsafe(no_mangle)]

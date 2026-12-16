@@ -1,9 +1,10 @@
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Corners, Edges, Font, Pixels, RenderImage, TextRun,
-    UnderlineStyle, Window, fill, point, px, quad, rgb, size, transparent_black,
+    BorderStyle, Bounds, ContentMask, Corners, Edges, Font, LineLayout, Pixels, RenderImage,
+    TextRun, UnderlineStyle, Window, fill, point, px, quad, rgb, size, transparent_black,
 };
 
 pub const GPUI_OP_FILL_RECT: u32 = 1;
@@ -313,15 +314,16 @@ pub struct WindowScene {
 }
 
 impl WindowScene {
-    pub fn apply_commit(&mut self, clear_all: bool, new_ops: Vec<SceneOp>) {
+    pub fn apply_commit(&mut self, clear_all: bool, new_ops: Vec<SceneOp>) -> u64 {
         if clear_all {
             let mut next = Vec::new();
             Self::apply_seq(&mut next, new_ops);
+            let merged = compact_fills(&mut next);
             self.ops = Rc::new(next);
-            return;
+            return merged;
         }
         if new_ops.is_empty() {
-            return;
+            return 0;
         }
 
         let existing = Rc::make_mut(&mut self.ops);
@@ -330,6 +332,7 @@ impl WindowScene {
         if existing.len() > 2500 {
             compact_occluded_ops(existing);
         }
+        compact_fills(existing)
     }
 
     fn apply_seq(existing: &mut Vec<SceneOp>, new_ops: Vec<SceneOp>) {
@@ -460,6 +463,133 @@ fn compact_occluded_ops(ops: &mut Vec<SceneOp>) {
     });
 }
 
+fn try_merge_fill(prev: &mut SceneOp, cur: &SceneOp) -> bool {
+    let SceneOp::FillRect {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+        color_rgb: pc,
+        clip: pclip,
+    } = prev
+    else {
+        return false;
+    };
+    let SceneOp::FillRect {
+        x: cx,
+        y: cy,
+        w: cw,
+        h: ch,
+        color_rgb: cc,
+        clip: cclip,
+    } = cur
+    else {
+        return false;
+    };
+    if *pc != *cc || *pclip != *cclip || *pw <= 0 || *ph <= 0 || *cw <= 0 || *ch <= 0 {
+        return false;
+    }
+    if *py == *cy && *ph == *ch && (*px + *pw == *cx || *cx + *cw == *px) {
+        let min_x = (*px).min(*cx);
+        let max_x2 = (*px + *pw).max(*cx + *cw);
+        *px = min_x;
+        *pw = max_x2 - min_x;
+        return true;
+    }
+    if *px == *cx && *pw == *cw && (*py + *ph == *cy || *cy + *ch == *py) {
+        let min_y = (*py).min(*cy);
+        let max_y2 = (*py + *ph).max(*cy + *ch);
+        *py = min_y;
+        *ph = max_y2 - min_y;
+        return true;
+    }
+    false
+}
+
+/// Merge adjacent contiguous `FillRect` ops that share color and clip while preserving draw order.
+pub fn compact_fills(ops: &mut Vec<SceneOp>) -> u64 {
+    if ops.len() < 2 {
+        return 0;
+    }
+    let mut out = Vec::with_capacity(ops.len());
+    let mut merged = 0u64;
+    for op in ops.drain(..) {
+        if let Some(prev) = out.last_mut()
+            && try_merge_fill(prev, &op)
+        {
+            merged += 1;
+            continue;
+        }
+        out.push(op);
+    }
+    *ops = out;
+    merged
+}
+
+pub const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphRunKey {
+    pub font: Font,
+    pub font_size_bits: u32,
+    pub force_width_bits: Option<u32>,
+    pub text: String,
+}
+
+/// Bounded FIFO cache for shaped GPUI `LineLayout` runs, keyed without foreground color.
+pub struct GlyphRunCache<V = Arc<LineLayout>> {
+    map: HashMap<GlyphRunKey, V>,
+    order: VecDeque<GlyphRunKey>,
+    max_entries: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl<V> Default for GlyphRunCache<V> {
+    fn default() -> Self {
+        Self::new(MAX_GLYPH_CACHE_ENTRIES)
+    }
+}
+
+impl<V> GlyphRunCache<V> {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (self.hits, self.misses, self.map.len() as u64)
+    }
+}
+
+impl<V: Clone> GlyphRunCache<V> {
+    pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: GlyphRunKey, build: F) -> V {
+        if let Some(cached) = self.map.get(&key) {
+            self.hits += 1;
+            return cached.clone();
+        }
+        self.misses += 1;
+        let value = build();
+        if self.max_entries > 0 {
+            while self.map.len() >= self.max_entries {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.map.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+            self.map.insert(key, value.clone());
+        }
+        value
+    }
+}
+
 pub fn sanitize_line_text(bytes: &[u8]) -> String {
     let s = String::from_utf8_lossy(bytes);
     if s.contains(['\n', '\r']) {
@@ -476,6 +606,7 @@ pub fn paint_scene_offset(
     ox: i32,
     oy: i32,
     outer_clip: Option<ClipRect>,
+    glyph_cache: &mut GlyphRunCache,
     window: &mut Window,
 ) {
     for op in ops {
@@ -509,7 +640,7 @@ pub fn paint_scene_offset(
         }
         let mask = shifted_clip.map(ClipRect::to_content_mask);
         window.with_content_mask(mask, |window| {
-            paint_single_op(op, ox, oy, shifted_clip, window);
+            paint_single_op(op, ox, oy, shifted_clip, glyph_cache, window);
         });
     }
 }
@@ -519,6 +650,7 @@ fn paint_single_op(
     ox: i32,
     oy: i32,
     shifted_clip: Option<ClipRect>,
+    glyph_cache: &mut GlyphRunCache,
     window: &mut Window,
 ) {
     match op {
@@ -611,20 +743,28 @@ fn paint_single_op(
                 return;
             }
             let color = gpui::Hsla::from(rgb(*color_rgb));
-            let runs = [TextRun {
-                len: text.len(),
+            let key = GlyphRunKey {
                 font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let layout = window.text_system().layout_line(
-                text.clone(),
-                px(*font_size),
-                &runs,
-                force_width.map(px),
-            );
+                font_size_bits: font_size.to_bits(),
+                force_width_bits: force_width.map(f32::to_bits),
+                text: text.clone(),
+            };
+            let layout = glyph_cache.get_or_insert_with(key, || {
+                let runs = [TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                window.text_system().layout_line(
+                    text.clone(),
+                    px(*font_size),
+                    &runs,
+                    force_width.map(px),
+                )
+            });
             let origin_x = px((*x + ox) as f32);
             let base_y = px((*baseline_y + oy) as f32);
             for run in &layout.runs {
@@ -754,7 +894,7 @@ mod tests {
             false,
             vec![
                 fill_op(0, 0, 200, 20, 0x111111),
-                fill_op(0, 20, 200, 20, 0x111111),
+                fill_op(0, 20, 200, 20, 0x222222),
             ],
         );
         // Redrawing row 0 prunes only row 0's prior FillRect.
@@ -765,7 +905,7 @@ mod tests {
                 SceneOp::FillRect { y: y0, color_rgb: c0, .. },
                 SceneOp::FillRect { y: y1, color_rgb: c1, .. },
             ) => {
-                assert_eq!((*y0, *c0), (20, 0x111111));
+                assert_eq!((*y0, *c0), (20, 0x222222));
                 assert_eq!((*y1, *c1), (0, 0x333333));
             }
             _ => panic!("unexpected op variants"),
@@ -895,5 +1035,116 @@ mod tests {
                 })
             ))
         );
+    }
+
+    #[test]
+    fn compact_fills_merges_contiguous_same_color_and_preserves_order() {
+        let clip_a = Some(ClipRect {
+            x: 0,
+            y: 0,
+            w: 200,
+            h: 200,
+        });
+        let clip_b = Some(ClipRect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        });
+        let mut ops = vec![
+            SceneOp::FillRect {
+                x: 0,
+                y: 0,
+                w: 40,
+                h: 20,
+                color_rgb: 0x112233,
+                clip: clip_a,
+            },
+            SceneOp::FillRect {
+                x: 40,
+                y: 0,
+                w: 60,
+                h: 20,
+                color_rgb: 0x112233,
+                clip: clip_a,
+            },
+            SceneOp::FillRect {
+                x: 0,
+                y: 20,
+                w: 100,
+                h: 20,
+                color_rgb: 0x112233,
+                clip: clip_a,
+            },
+            SceneOp::FillRect {
+                x: 0,
+                y: 40,
+                w: 100,
+                h: 20,
+                color_rgb: 0x445566,
+                clip: clip_a,
+            },
+            SceneOp::FillRect {
+                x: 0,
+                y: 60,
+                w: 100,
+                h: 20,
+                color_rgb: 0x445566,
+                clip: clip_b,
+            },
+            SceneOp::Underline {
+                x: 0,
+                y: 18,
+                w: 50,
+                thickness: 1,
+                color_rgb: 0xffffff,
+                wavy: false,
+                clip: clip_a,
+            },
+            SceneOp::FillRect {
+                x: 0,
+                y: 80,
+                w: 100,
+                h: 20,
+                color_rgb: 0x445566,
+                clip: clip_b,
+            },
+        ];
+
+        let merged = compact_fills(&mut ops);
+        assert_eq!(merged, 2);
+        assert_eq!(ops.len(), 5);
+        match ops[0] {
+            SceneOp::FillRect {
+                x,
+                y,
+                w,
+                h,
+                color_rgb,
+                ..
+            } => assert_eq!((x, y, w, h, color_rgb), (0, 0, 100, 40, 0x112233)),
+            _ => panic!("expected merged FillRect at index 0"),
+        }
+    }
+
+    #[test]
+    fn glyph_run_cache_bounds_entries_and_tracks_hits_misses() {
+        let mut cache = GlyphRunCache::<u32>::new(2);
+        let font = gpui::font("DejaVu Sans Mono");
+        let mk_key = |text: &str| GlyphRunKey {
+            font: font.clone(),
+            font_size_bits: 14.0f32.to_bits(),
+            force_width_bits: None,
+            text: text.to_string(),
+        };
+
+        assert_eq!(cache.get_or_insert_with(mk_key("a"), || 1), 1);
+        assert_eq!(cache.get_or_insert_with(mk_key("a"), || 99), 1);
+        assert_eq!(cache.get_or_insert_with(mk_key("b"), || 2), 2);
+        assert_eq!(cache.get_or_insert_with(mk_key("c"), || 3), 3);
+
+        // "a" should have been evicted when "c" was inserted at capacity 2.
+        assert_eq!(cache.get_or_insert_with(mk_key("a"), || 4), 4);
+        assert_eq!(cache.stats(), (1, 4, 2));
     }
 }
