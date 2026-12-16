@@ -17,8 +17,8 @@ use gpui::{
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
 use scene::{
-    ClipRect, GPUI_OP_FILL_RECT, GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE,
-    GpuiDrawOp, SceneOp, WindowScene, paint_scene, sanitize_line_text,
+    ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN,
+    GPUI_OP_UNDERLINE, GpuiDrawOp, SceneOp, WindowScene, paint_scene, sanitize_line_text,
 };
 
 pub const GPUI_EVENT_NONE: u32 = 0;
@@ -955,6 +955,15 @@ pub extern "C" fn gpui_rust_commit_ops(
                         clip,
                     });
                 }
+                GPUI_OP_COPY_RECT => scene_ops.push(SceneOp::CopyRect {
+                    src_x: op.src_x,
+                    src_y: op.src_y,
+                    dst_x: op.x,
+                    dst_y: op.y,
+                    w: op.width,
+                    h: op.height,
+                    bg_rgb: op.color_rgb,
+                }),
                 _ => {}
             }
         }

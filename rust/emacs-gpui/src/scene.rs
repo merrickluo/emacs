@@ -9,6 +9,7 @@ pub const GPUI_OP_FILL_RECT: u32 = 1;
 pub const GPUI_OP_STROKE_RECT: u32 = 2;
 pub const GPUI_OP_TEXT_RUN: u32 = 3;
 pub const GPUI_OP_UNDERLINE: u32 = 4;
+pub const GPUI_OP_COPY_RECT: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -20,6 +21,8 @@ pub struct GpuiDrawOp {
     pub width: i32,
     pub height: i32,
     pub baseline_y: i32,
+    pub src_x: i32,
+    pub src_y: i32,
     pub clip_x: i32,
     pub clip_y: i32,
     pub clip_w: i32,
@@ -48,6 +51,11 @@ impl ClipRect {
         let x1 = (x + w).min(self.x + self.w);
         let y1 = (y + h).min(self.y + self.h);
         (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+    }
+
+    fn intersect(self, other: ClipRect) -> ClipRect {
+        let (x, y, w, h) = self.intersect_rect(other.x, other.y, other.w, other.h);
+        ClipRect { x, y, w, h }
     }
 
     fn to_content_mask(self) -> ContentMask<Pixels> {
@@ -101,6 +109,15 @@ pub enum SceneOp {
         wavy: bool,
         clip: Option<ClipRect>,
     },
+    CopyRect {
+        src_x: i32,
+        src_y: i32,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        bg_rgb: u32,
+    },
 }
 
 impl SceneOp {
@@ -123,10 +140,110 @@ impl SceneOp {
                 clip,
                 ..
             } => (*x, *y, *w, (*thickness).max(2), *clip),
+            SceneOp::CopyRect {
+                dst_x, dst_y, w, h, ..
+            } => (*dst_x, *dst_y, *w, *h, None),
         };
         match clip {
             Some(c) => c.intersect_rect(x, y, w, h),
             None => (x, y, w.max(0), h.max(0)),
+        }
+    }
+
+    fn translated_clipped(&self, src: ClipRect, dx: i32, dy: i32) -> Option<SceneOp> {
+        let eb = self.effective_bounds();
+        let (_, _, iw, ih) = src.intersect_rect(eb.0, eb.1, eb.2, eb.3);
+        if iw <= 0 || ih <= 0 {
+            return None;
+        }
+        let merge_clip = |orig: Option<ClipRect>| {
+            let c = match orig {
+                Some(c) => c.intersect(src),
+                None => src,
+            };
+            Some(ClipRect {
+                x: c.x + dx,
+                y: c.y + dy,
+                w: c.w,
+                h: c.h,
+            })
+        };
+        match self {
+            SceneOp::FillRect {
+                x,
+                y,
+                w,
+                h,
+                color_rgb,
+                clip,
+            } => Some(SceneOp::FillRect {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                color_rgb: *color_rgb,
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::StrokeRect {
+                x,
+                y,
+                w,
+                h,
+                thickness,
+                color_rgb,
+                clip,
+            } => Some(SceneOp::StrokeRect {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                thickness: *thickness,
+                color_rgb: *color_rgb,
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::TextRun {
+                x,
+                y,
+                w,
+                h,
+                baseline_y,
+                color_rgb,
+                font,
+                font_size,
+                force_width,
+                text,
+                clip,
+            } => Some(SceneOp::TextRun {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                baseline_y: baseline_y + dy,
+                color_rgb: *color_rgb,
+                font: font.clone(),
+                font_size: *font_size,
+                force_width: *force_width,
+                text: text.clone(),
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::Underline {
+                x,
+                y,
+                w,
+                thickness,
+                color_rgb,
+                wavy,
+                clip,
+            } => Some(SceneOp::Underline {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                thickness: *thickness,
+                color_rgb: *color_rgb,
+                wavy: *wavy,
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::CopyRect { .. } => None,
         }
     }
 }
@@ -139,14 +256,50 @@ pub struct WindowScene {
 impl WindowScene {
     pub fn apply_commit(&mut self, clear_all: bool, new_ops: Vec<SceneOp>) {
         if clear_all {
-            self.ops = Rc::new(new_ops);
+            let mut next = Vec::new();
+            Self::apply_seq(&mut next, new_ops);
+            self.ops = Rc::new(next);
             return;
         }
         if new_ops.is_empty() {
             return;
         }
 
-        let fill_rects: Vec<(i32, i32, i32, i32)> = new_ops
+        let existing = Rc::make_mut(&mut self.ops);
+        Self::apply_seq(existing, new_ops);
+
+        if existing.len() > 2500 {
+            compact_occluded_ops(existing);
+        }
+    }
+
+    fn apply_seq(existing: &mut Vec<SceneOp>, new_ops: Vec<SceneOp>) {
+        let mut batch: Vec<SceneOp> = Vec::new();
+        for op in new_ops {
+            match op {
+                SceneOp::CopyRect {
+                    src_x,
+                    src_y,
+                    dst_x,
+                    dst_y,
+                    w,
+                    h,
+                    bg_rgb,
+                } => {
+                    Self::flush_batch(existing, &mut batch);
+                    Self::apply_copy_rect(existing, src_x, src_y, dst_x, dst_y, w, h, bg_rgb);
+                }
+                other => batch.push(other),
+            }
+        }
+        Self::flush_batch(existing, &mut batch);
+    }
+
+    fn flush_batch(existing: &mut Vec<SceneOp>, batch: &mut Vec<SceneOp>) {
+        if batch.is_empty() {
+            return;
+        }
+        let fill_rects: Vec<(i32, i32, i32, i32)> = batch
             .iter()
             .filter_map(|op| match op {
                 SceneOp::FillRect { .. } => {
@@ -157,15 +310,57 @@ impl WindowScene {
             })
             .collect();
 
-        let existing = Rc::make_mut(&mut self.ops);
         if !fill_rects.is_empty() {
             existing.retain(|op| !is_occluded_by_any(op.effective_bounds(), &fill_rects));
         }
-        existing.extend(new_ops);
+        existing.append(batch);
+    }
 
-        if existing.len() > 2500 {
-            compact_occluded_ops(existing);
+    fn apply_copy_rect(
+        existing: &mut Vec<SceneOp>,
+        src_x: i32,
+        src_y: i32,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        bg_rgb: u32,
+    ) {
+        if w <= 0 || h <= 0 || (src_x == dst_x && src_y == dst_y) {
+            return;
         }
+
+        let src = ClipRect {
+            x: src_x,
+            y: src_y,
+            w,
+            h,
+        };
+        let dst = ClipRect {
+            x: dst_x,
+            y: dst_y,
+            w,
+            h,
+        };
+        let dx = dst_x - src_x;
+        let dy = dst_y - src_y;
+
+        let copied: Vec<SceneOp> = existing
+            .iter()
+            .filter_map(|op| op.translated_clipped(src, dx, dy))
+            .collect();
+
+        let dst_bounds = (dst_x, dst_y, w, h);
+        existing.retain(|op| !rect_contains(dst_bounds, op.effective_bounds()));
+        existing.push(SceneOp::FillRect {
+            x: dst_x,
+            y: dst_y,
+            w,
+            h,
+            color_rgb: bg_rgb,
+            clip: Some(dst),
+        });
+        existing.extend(copied);
     }
 }
 
@@ -224,6 +419,7 @@ pub fn paint_scene(ops: &[SceneOp], window: &mut Window) {
             | SceneOp::StrokeRect { clip, .. }
             | SceneOp::TextRun { clip, .. }
             | SceneOp::Underline { clip, .. } => clip.map(ClipRect::to_content_mask),
+            SceneOp::CopyRect { .. } => None,
         };
         window.with_content_mask(mask, |window| paint_single_op(op, window));
     }
@@ -353,6 +549,7 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                 }
             }
         }
+        SceneOp::CopyRect { .. } => {}
     }
 }
 
@@ -408,5 +605,79 @@ mod tests {
             }
             _ => panic!("unexpected op variants"),
         }
+    }
+
+    #[test]
+    fn copy_rect_translates_and_clips_ops() {
+        let mut scene = WindowScene::default();
+        scene.apply_commit(
+            false,
+            vec![
+                fill_op(0, 20, 100, 20, 0xffffff),
+                SceneOp::TextRun {
+                    x: 10,
+                    y: 20,
+                    w: 80,
+                    h: 20,
+                    baseline_y: 35,
+                    color_rgb: 0x000000,
+                    font: gpui::font("DejaVu Sans Mono"),
+                    font_size: 14.0,
+                    force_width: Some(8.0),
+                    text: "hello".to_string(),
+                    clip: None,
+                },
+                // Old op in destination area that should be overwritten/pruned.
+                fill_op(0, 40, 100, 20, 0xabcdef),
+            ],
+        );
+
+        scene.apply_commit(
+            false,
+            vec![SceneOp::CopyRect {
+                src_x: 0,
+                src_y: 20,
+                dst_x: 0,
+                dst_y: 40,
+                w: 100,
+                h: 20,
+                bg_rgb: 0xffffff,
+            }],
+        );
+
+        let moved_text = scene.ops.iter().find_map(|op| match op {
+            SceneOp::TextRun {
+                x,
+                y,
+                baseline_y,
+                clip,
+                text,
+                ..
+            } if *y == 40 => Some((*x, *y, *baseline_y, *clip, text.as_str())),
+            _ => None,
+        });
+        assert_eq!(
+            moved_text,
+            Some((
+                10,
+                40,
+                55,
+                Some(ClipRect {
+                    x: 0,
+                    y: 40,
+                    w: 100,
+                    h: 20
+                }),
+                "hello"
+            ))
+        );
+        // Old destination FillRect 0xabcdef should have been pruned.
+        assert!(!scene.ops.iter().any(|op| matches!(
+            op,
+            SceneOp::FillRect {
+                color_rgb: 0xabcdef,
+                ..
+            }
+        )));
     }
 }

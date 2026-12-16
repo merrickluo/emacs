@@ -89,7 +89,8 @@ enum gpui_draw_op_kind
   GPUI_OP_FILL_RECT = 1,
   GPUI_OP_STROKE_RECT = 2,
   GPUI_OP_TEXT_RUN = 3,
-  GPUI_OP_UNDERLINE = 4
+  GPUI_OP_UNDERLINE = 4,
+  GPUI_OP_COPY_RECT = 5
 };
 
 struct gpui_draw_op
@@ -101,6 +102,8 @@ struct gpui_draw_op
   int32_t width;
   int32_t height;
   int32_t baseline_y;
+  int32_t src_x;
+  int32_t src_y;
   int32_t clip_x;
   int32_t clip_y;
   int32_t clip_w;

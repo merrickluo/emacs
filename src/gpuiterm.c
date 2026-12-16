@@ -497,6 +497,75 @@ gpui_emit_underline (struct frame *f, int x, int y, int w, int thickness,
 }
 
 static void
+gpui_emit_copy_rect (struct frame *f, int src_x, int src_y,
+		     int dst_x, int dst_y, int w, int h)
+{
+  if (w <= 0 || h <= 0 || (src_x == dst_x && src_y == dst_y))
+    return;
+  struct gpui_draw_op op;
+  memset (&op, 0, sizeof op);
+  op.kind = GPUI_OP_COPY_RECT;
+  op.color_rgb = gpui_pixel_to_rgb (FRAME_BACKGROUND_PIXEL (f));
+  op.src_x = src_x;
+  op.src_y = src_y;
+  op.x = dst_x;
+  op.y = dst_y;
+  op.width = w;
+  op.height = h;
+  gpui_push_op (f, &op);
+}
+
+static void
+gpui_scroll_run (struct window *w, struct run *run)
+{
+  struct frame *f = XFRAME (w->frame);
+  int x, y, width, height, from_y, to_y, bottom_y;
+
+  window_box (w, ANY_AREA, &x, &y, &width, &height);
+
+  from_y = WINDOW_TO_FRAME_PIXEL_Y (w, run->current_y);
+  to_y = WINDOW_TO_FRAME_PIXEL_Y (w, run->desired_y);
+  bottom_y = y + height;
+
+  if (to_y < from_y)
+    {
+      if (from_y + run->height > bottom_y)
+	height = bottom_y - from_y;
+      else
+	height = run->height;
+
+      if (to_y < y)
+	{
+	  int d = y - to_y;
+	  height -= d;
+	  to_y += d;
+	  from_y += d;
+	}
+    }
+  else
+    {
+      if (to_y + run->height > bottom_y)
+	height = bottom_y - to_y;
+      else
+	height = run->height;
+    }
+
+  block_input ();
+  gui_clear_cursor (w);
+  if (width > 0 && height > 0 && from_y != to_y)
+    gpui_emit_copy_rect (f, x, from_y, x, to_y, width, height);
+  unblock_input ();
+}
+
+static void
+gpui_shift_glyphs_for_insert (struct frame *f, int x, int y,
+			      int width, int height, int shift_by)
+{
+  if (width > 0 && height > 0 && shift_by != 0)
+    gpui_emit_copy_rect (f, x, y, x + shift_by, y, width, height);
+}
+
+static void
 gpui_commit_frame (struct frame *f)
 {
   struct gpui_output *out = FRAME_OUTPUT_DATA (f);
@@ -1912,7 +1981,7 @@ static struct redisplay_interface gpui_redisplay_interface =
     gui_write_glyphs,
     gui_insert_glyphs,
     gui_clear_end_of_line,
-    NULL, /* scroll_run_hook */
+    gpui_scroll_run,
     gpui_after_update_window_line,
     NULL, /* update_window_begin_hook */
     NULL, /* update_window_end_hook */
@@ -1931,7 +2000,7 @@ static struct redisplay_interface gpui_redisplay_interface =
     gpui_draw_window_cursor,
     gpui_draw_vertical_window_border,
     gpui_draw_window_divider,
-    NULL, /* shift_glyphs_for_insert */
+    gpui_shift_glyphs_for_insert,
     gpui_show_hourglass,
     gpui_hide_hourglass,
     gpui_default_font_parameter,

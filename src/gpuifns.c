@@ -446,7 +446,7 @@ gpui_create_frame (Lisp_Object parms)
   f->terminal = dpyinfo->terminal;
   f->output_method = output_gpui;
   f->output_data.gpui = xzalloc (sizeof *f->output_data.gpui);
-  f->output_data.gpui->bg_rgb = 0x1e1e2e;
+  f->output_data.gpui->bg_rgb = 0xffffff;
 
   fset_icon_name (f, gui_display_get_arg (dpyinfo, parms, Qicon_name,
 					  "iconName", "Title",
@@ -498,13 +498,13 @@ gpui_create_frame (Lisp_Object parms)
   gui_default_parameter (f, parms, Qhorizontal_scroll_bars, Qnil,
 			 "horizontalScrollBars", "HorizontalScrollBars",
 			 RES_TYPE_SYMBOL);
-  gui_default_parameter (f, parms, Qforeground_color, build_string ("white"),
+  gui_default_parameter (f, parms, Qforeground_color, build_string ("black"),
 			 "foreground", "Foreground", RES_TYPE_STRING);
-  gui_default_parameter (f, parms, Qbackground_color, build_string ("#1e1e2e"),
+  gui_default_parameter (f, parms, Qbackground_color, build_string ("white"),
 			 "background", "Background", RES_TYPE_STRING);
-  gui_default_parameter (f, parms, Qcursor_color, build_string ("white"),
+  gui_default_parameter (f, parms, Qcursor_color, build_string ("black"),
 			 "cursorColor", "Foreground", RES_TYPE_STRING);
-  gui_default_parameter (f, parms, Qmouse_color, build_string ("white"),
+  gui_default_parameter (f, parms, Qmouse_color, build_string ("black"),
 			 "pointerColor", "Foreground", RES_TYPE_STRING);
   gui_default_parameter (f, parms, Qline_spacing, Qnil,
 			 "lineSpacing", "LineSpacing", RES_TYPE_NUMBER);
