@@ -3191,7 +3191,7 @@ dnl use the toolkit if we have gtk, or X11R5 or newer.
     if test "$HAVE_GPUI_PKG" != "yes"; then
       AC_MSG_ERROR([--with-gpui requires xcb, freetype2, xkbcommon, xkbcommon-x11, and fontconfig])
     fi
-    GPUI_OBJ="gpuiterm.o gpuifns.o gpuifont.o"
+    GPUI_OBJ="gpuiterm.o gpuifns.o gpuifont.o gpuiselect.o"
     GPUI_LIBS="$GPUI_PKG_LIBS -lutil -lrt -lpthread -lm -ldl"
   ;;
 esac

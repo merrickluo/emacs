@@ -2467,6 +2467,7 @@ android_emacs_init (int argc, char **argv, char *dump_file)
       syms_of_gpuiterm ();
       syms_of_gpuifns ();
       syms_of_gpuifont ();
+      syms_of_gpuiselect ();
       syms_of_fontset ();
 #endif /* HAVE_GPUI */
 

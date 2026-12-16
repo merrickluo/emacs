@@ -246,6 +246,7 @@ extern void gpui_init_frame_cursors (struct frame *f);
 extern void syms_of_gpuiterm (void);
 extern void syms_of_gpuifns (void);
 extern void syms_of_gpuifont (void);
+extern void syms_of_gpuiselect (void);
 extern uint32_t gpuifont_get_handle (struct font *font);
 extern int gpui_draw_glyphs_text (struct glyph_string *s, int from, int to,
 				  int x, int y, bool with_background);

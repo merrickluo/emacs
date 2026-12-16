@@ -492,7 +492,7 @@ SOME_MACHINE_OBJECTS = dosfns.o msdos.o \
   xsettings.o xgselect.o termcap.o hbfont.o \
   haikuterm.o haikufns.o haikumenu.o haikufont.o androidterm.o androidfns.o \
   androidfont.o androidselect.c androidvfs.c sfntfont-android.c sfntfont.c \
-  gpuiterm.o gpuifns.o gpuifont.o
+  gpuiterm.o gpuifns.o gpuifont.o gpuiselect.o
 
 ## List of object files that make-docfile should not be told about.
 otherobj= $(TERMCAP_OBJ) $(WIDGET_OBJ) $(LIBOBJS)

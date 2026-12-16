@@ -367,6 +367,24 @@ gpui_emit_scroll_event (struct frame *f, struct gpui_event *ev,
   (*count)++;
 }
 
+static Lisp_Object
+gpui_take_event_text_lisp (uint32_t text_id)
+{
+  if (text_id == 0)
+    return Qnil;
+  size_t len = gpui_rust_take_event_text (text_id, NULL, 0);
+  if (len == 0)
+    return empty_unibyte_string;
+
+  uint8_t *buf = xmalloc (len);
+  size_t copied = gpui_rust_take_event_text (text_id, buf, len);
+  Lisp_Object str = copied > 0
+    ? make_string ((const char *) buf, (ptrdiff_t) copied)
+    : empty_unibyte_string;
+  xfree (buf);
+  return str;
+}
+
 static int
 gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 {
@@ -527,6 +545,46 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  dpyinfo->resx = 96.0 * ev.delta_x;
 	  dpyinfo->resy = 96.0 * ev.delta_x;
 	  SET_FRAME_GARBAGED (f);
+	  break;
+
+	case GPUI_EVENT_PREEDIT:
+	  if (!f)
+	    break;
+	  inev.kind = PREEDIT_TEXT_EVENT;
+	  inev.code = 0;
+	  inev.timestamp = ev.timestamp_ms;
+	  XSETFRAME (inev.frame_or_window, f);
+	  if (ev.code == 0)
+	    inev.arg = Qnil;
+	  else
+	    {
+	      Lisp_Object str = gpui_take_event_text_lisp (ev.code);
+	      inev.arg = list1 (Fcons (str, list1 (Fcons (Qul, Qt))));
+	    }
+	  break;
+
+	case GPUI_EVENT_TEXT_COMMIT:
+	  if (!f || ev.code == 0)
+	    break;
+	  {
+	    Lisp_Object str = gpui_take_event_text_lisp (ev.code);
+	    ptrdiff_t nchars = SCHARS (str);
+	    for (ptrdiff_t i = 0, i_byte = 0; i < nchars; )
+	      {
+		int ch = fetch_string_char_advance (str, &i, &i_byte);
+		struct input_event ce;
+		EVENT_INIT (ce);
+		ce.kind = (ch < 128
+			   ? ASCII_KEYSTROKE_EVENT
+			   : MULTIBYTE_CHAR_KEYSTROKE_EVENT);
+		ce.code = (unsigned int) ch;
+		ce.modifiers = 0;
+		ce.timestamp = ev.timestamp_ms;
+		XSETFRAME (ce.frame_or_window, f);
+		kbd_buffer_store_event_hold (&ce, hold_quit);
+		count++;
+	      }
+	  }
 	  break;
 
 	default:
@@ -1759,6 +1817,16 @@ gpui_draw_window_cursor (struct window *w, struct glyph_row *glyph_row,
     default:
       emacs_abort ();
     }
+
+  if (w == XWINDOW (f->selected_window))
+    {
+      int ime_x = WINDOW_TEXT_TO_FRAME_PIXEL_X (w, w->phys_cursor.x);
+      int ime_y = WINDOW_TO_FRAME_PIXEL_Y (w, w->phys_cursor.y);
+      int ime_w = max (w->phys_cursor_width, 1);
+      int ime_h = max (glyph_row->height, FRAME_LINE_HEIGHT (f));
+      gpui_rust_set_ime_cursor_rect (FRAME_GPUI_WINDOW (f),
+				     ime_x, ime_y, ime_w, ime_h);
+    }
 }
 
 static void
@@ -2666,6 +2734,7 @@ syms_of_gpuiterm (void)
 	  "x-use-underline-position-properties");
   DEFSYM (Qx_underline_at_descent_line,
 	  "x-underline-at-descent-line");
+  DEFSYM (Qul, "ul");
 
   DEFVAR_BOOL ("x-use-underline-position-properties",
 	       x_use_underline_position_properties,
