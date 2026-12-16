@@ -166,6 +166,12 @@ typedef struct android_display_info Display_Info;
 typedef struct android_image *Emacs_Pix_Container;
 #endif
 
+#ifdef HAVE_GPUI
+#include "gpuigui.h"
+typedef struct gpui_display_info Display_Info;
+typedef Emacs_Pixmap Emacs_Pix_Container;
+#endif
+
 #ifdef HAVE_WINDOW_SYSTEM
 # include <time.h>
 # include "fontset.h"
@@ -3759,7 +3765,7 @@ ptrdiff_t lookup_image (struct frame *, Lisp_Object, int);
 Lisp_Object image_spec_value (Lisp_Object, Lisp_Object, bool *);
 
 #if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_NS \
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+  || defined HAVE_HAIKU || defined HAVE_ANDROID || defined HAVE_GPUI
 #define RGB_PIXEL_COLOR unsigned long
 #endif
 

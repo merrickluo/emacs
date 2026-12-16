@@ -5,7 +5,7 @@ edition = "2024"
 
 [lib]
 name = "emacs_gpui"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 async-channel = "2.5"

@@ -5793,6 +5793,10 @@ garbage_collect (void)
   mark_haiku_display ();
 #endif
 
+#ifdef HAVE_GPUI
+  mark_gpui_display ();
+#endif
+
 #ifdef HAVE_WINDOW_SYSTEM
   mark_fringe_data ();
 #endif

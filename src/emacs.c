@@ -1313,8 +1313,21 @@ maybe_load_seccomp (int argc, char **argv)
 #endif  /* SECCOMP_USABLE */
 
 #if !defined HAVE_ANDROID || defined ANDROID_STUBIFY
+#ifdef HAVE_GPUI
+static int emacs_main_inner (int argc, char **argv);
+
 int
 main (int argc, char **argv)
+{
+  return gpui_main_entry (argc, argv, emacs_main_inner);
+}
+
+static int
+emacs_main_inner (int argc, char **argv)
+#else
+int
+main (int argc, char **argv)
+#endif
 #else
 int
 android_emacs_init (int argc, char **argv, char *dump_file)
@@ -2450,6 +2463,12 @@ android_emacs_init (int argc, char **argv, char *dump_file)
       syms_of_sfntfont_android ();
 #endif /* !ANDROID_STUBIFY */
 #endif /* HAVE_ANDROID */
+#ifdef HAVE_GPUI
+      syms_of_gpuiterm ();
+      syms_of_gpuifns ();
+      syms_of_gpuifont ();
+      syms_of_fontset ();
+#endif /* HAVE_GPUI */
 
       syms_of_gnutls ();
 
@@ -3167,6 +3186,10 @@ shut_down_emacs (int sig, Lisp_Object stuff)
 
 #ifdef HAVE_NS
   ns_term_shutdown (sig);
+#endif
+
+#ifdef HAVE_GPUI
+  gpui_shutdown_display ();
 #endif
 
 #ifdef HAVE_LIBXML2

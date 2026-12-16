@@ -1,0 +1,1121 @@
+/* GPUI window system terminal, event loop, and redisplay bridge.
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+This file is part of GNU Emacs.
+
+GNU Emacs is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at
+your option) any later version.
+
+GNU Emacs is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
+
+#include <config.h>
+
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lisp.h"
+#include "blockinput.h"
+#include "frame.h"
+#include "keyboard.h"
+#include "process.h"
+#include "termhooks.h"
+#include "termchar.h"
+#include "dispextern.h"
+#include "font.h"
+#include "fontset.h"
+#include "window.h"
+#include "gpui_ffi.h"
+#include "gpuiterm.h"
+
+struct gpui_display_info *x_display_list;
+
+char *
+get_keysym_name (int keysym)
+{
+  static char value[16];
+  sprintf (value, "%d", keysym);
+  return value;
+}
+
+static bool gpui_main_thread_active;
+static int gpui_event_fd = -1;
+
+struct gpui_emacs_thread_args
+{
+  int argc;
+  char **argv;
+  int (*entry) (int, char **);
+  sigset_t orig_mask;
+  int status;
+};
+
+static bool
+gpui_arg_matches (const char *arg, const char *flag)
+{
+  size_t len = strlen (flag);
+  return strcmp (arg, flag) == 0
+    || (strncmp (arg, flag, len) == 0 && arg[len] == '=');
+}
+
+static bool
+gpui_should_start_gui (int argc, char **argv)
+{
+  const char *wayland = getenv ("WAYLAND_DISPLAY");
+  const char *x11 = getenv ("DISPLAY");
+
+  if ((!wayland || !*wayland) && (!x11 || !*x11))
+    return false;
+
+  for (int i = 1; i < argc && argv[i]; i++)
+    {
+      const char *a = argv[i];
+      if (strcmp (a, "--") == 0)
+	break;
+      if (gpui_arg_matches (a, "-temacs")
+	  || gpui_arg_matches (a, "--temacs")
+	  || strcmp (a, "-batch") == 0
+	  || strcmp (a, "--batch") == 0
+	  || gpui_arg_matches (a, "-script")
+	  || gpui_arg_matches (a, "--script")
+	  || strcmp (a, "-nw") == 0
+	  || strcmp (a, "--no-window-system") == 0
+	  || strcmp (a, "-t") == 0
+	  || gpui_arg_matches (a, "--terminal")
+	  || strcmp (a, "-version") == 0
+	  || strcmp (a, "--version") == 0
+	  || strcmp (a, "-help") == 0
+	  || strcmp (a, "--help") == 0
+	  || strcmp (a, "-fingerprint") == 0
+	  || strcmp (a, "--fingerprint") == 0
+	  || gpui_arg_matches (a, "-daemon")
+	  || gpui_arg_matches (a, "--daemon")
+	  || gpui_arg_matches (a, "--bg-daemon")
+	  || gpui_arg_matches (a, "--fg-daemon"))
+	return false;
+    }
+
+  return true;
+}
+
+static void *
+gpui_emacs_thread_main (void *arg)
+{
+  struct gpui_emacs_thread_args *ctx = arg;
+
+  pthread_sigmask (SIG_SETMASK, &ctx->orig_mask, NULL);
+  ctx->status = ctx->entry (ctx->argc, ctx->argv);
+  gpui_shutdown_display ();
+  return NULL;
+}
+
+int
+gpui_main_entry (int argc, char **argv, int (*entry) (int, char **))
+{
+  if (!gpui_should_start_gui (argc, argv))
+    return entry (argc, argv);
+
+  int fd = gpui_rust_init_ipc ();
+  if (fd < 0)
+    return entry (argc, argv);
+  gpui_event_fd = fd;
+
+  sigset_t block_set, orig_set;
+  sigemptyset (&block_set);
+  static const int masked_sigs[] = {
+    SIGINT, SIGCHLD, SIGIO, SIGALRM, SIGUSR1, SIGUSR2,
+    SIGPIPE, SIGWINCH, SIGPROF, SIGVTALRM, SIGHUP, SIGTERM
+  };
+  for (size_t i = 0; i < countof (masked_sigs); i++)
+    sigaddset (&block_set, masked_sigs[i]);
+
+  if (pthread_sigmask (SIG_BLOCK, &block_set, &orig_set) != 0)
+    return entry (argc, argv);
+
+  struct gpui_emacs_thread_args ctx = {
+    .argc = argc,
+    .argv = argv,
+    .entry = entry,
+    .orig_mask = orig_set,
+    .status = 0,
+  };
+
+  pthread_attr_t attr;
+  pthread_attr_init (&attr);
+  if (pthread_attr_setstacksize (&attr, 32 * 1024 * 1024) != 0)
+    pthread_attr_setstacksize (&attr, 16 * 1024 * 1024);
+
+  gpui_main_thread_active = true;
+
+  pthread_t emacs_thread;
+  int rc = pthread_create (&emacs_thread, &attr, gpui_emacs_thread_main, &ctx);
+  pthread_attr_destroy (&attr);
+  if (rc != 0)
+    {
+      gpui_main_thread_active = false;
+      pthread_sigmask (SIG_SETMASK, &orig_set, NULL);
+      return entry (argc, argv);
+    }
+
+  gpui_rust_run_app ();
+  gpui_main_thread_active = false;
+
+  pthread_join (emacs_thread, NULL);
+  return ctx.status;
+}
+
+bool
+gpui_available_p (void)
+{
+  return gpui_main_thread_active;
+}
+
+void
+gpui_shutdown_display (void)
+{
+  if (gpui_main_thread_active)
+    gpui_rust_shutdown ();
+}
+
+static struct frame *
+gpui_window_to_frame (uint64_t window_id)
+{
+  Lisp_Object tail, frame;
+
+  if (window_id == 0)
+    return NULL;
+
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *f = XFRAME (frame);
+      if (FRAME_GPUI_P (f) && FRAME_LIVE_P (f)
+	  && FRAME_GPUI_WINDOW (f) == window_id)
+	return f;
+    }
+
+  return NULL;
+}
+
+static unsigned int
+gpui_modifiers_to_emacs (uint32_t mods)
+{
+  unsigned int res = 0;
+
+  if (mods & GPUI_MOD_SHIFT)
+    res |= shift_modifier;
+  if (mods & GPUI_MOD_CTRL)
+    res |= ctrl_modifier;
+  if (mods & GPUI_MOD_META)
+    res |= meta_modifier;
+  if (mods & GPUI_MOD_SUPER)
+    res |= super_modifier;
+
+  return res;
+}
+
+static void
+gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
+{
+  struct frame *old_hl = dpyinfo->highlight_frame;
+
+  if (frame == dpyinfo->focused_frame)
+    return;
+
+  dpyinfo->focused_frame = frame;
+  if (frame)
+    {
+      dpyinfo->highlight_frame
+	= (FRAMEP (FRAME_FOCUS_FRAME (frame))
+	   ? XFRAME (FRAME_FOCUS_FRAME (frame))
+	   : frame);
+      if (!FRAME_LIVE_P (dpyinfo->highlight_frame))
+	{
+	  fset_focus_frame (frame, Qnil);
+	  dpyinfo->highlight_frame = frame;
+	}
+    }
+  else
+    dpyinfo->highlight_frame = NULL;
+
+  if (old_hl && FRAME_LIVE_P (old_hl) && old_hl != dpyinfo->highlight_frame)
+    gui_update_cursor (old_hl, true);
+  if (dpyinfo->highlight_frame)
+    gui_update_cursor (dpyinfo->highlight_frame, true);
+}
+
+static int
+gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
+{
+  struct gpui_display_info *dpyinfo = terminal->display_info.gpui;
+  struct gpui_event ev;
+  int count = 0;
+
+  if (!dpyinfo)
+    return 0;
+
+  block_input ();
+  while (gpui_rust_poll_event (&ev))
+    {
+      struct frame *f = gpui_window_to_frame (ev.window_id);
+      struct input_event inev;
+
+      EVENT_INIT (inev);
+      inev.kind = NO_EVENT;
+
+      switch (ev.kind)
+	{
+	case GPUI_EVENT_KEY:
+	  if (!f)
+	    break;
+	  inev.code = ev.code;
+	  if (ev.is_non_ascii)
+	    inev.kind = NON_ASCII_KEYSTROKE_EVENT;
+	  else
+	    inev.kind = (ev.code > 127
+			 ? MULTIBYTE_CHAR_KEYSTROKE_EVENT
+			 : ASCII_KEYSTROKE_EVENT);
+	  inev.timestamp = ev.timestamp_ms;
+	  inev.modifiers
+	    = (gpui_modifiers_to_emacs (ev.modifiers)
+	       | (extra_keyboard_modifiers
+		  & (meta_modifier | hyper_modifier
+		     | ctrl_modifier | alt_modifier | shift_modifier)));
+	  XSETFRAME (inev.frame_or_window, f);
+	  break;
+
+	case GPUI_EVENT_RESIZE:
+	  if (!f || ev.width <= 0 || ev.height <= 0)
+	    break;
+	  if (ev.width != FRAME_PIXEL_WIDTH (f)
+	      || ev.height != FRAME_PIXEL_HEIGHT (f))
+	    {
+	      change_frame_size (f, ev.width, ev.height, false, true, false);
+	      SET_FRAME_GARBAGED (f);
+	    }
+	  break;
+
+	case GPUI_EVENT_CLOSE:
+	  if (!f)
+	    break;
+	  inev.kind = DELETE_WINDOW_EVENT;
+	  inev.timestamp = ev.timestamp_ms;
+	  XSETFRAME (inev.frame_or_window, f);
+	  break;
+
+	case GPUI_EVENT_FOCUS:
+	  if (!f)
+	    break;
+	  if ((dpyinfo->focus_event_frame != f && ev.focused)
+	      || (dpyinfo->focus_event_frame == f && !ev.focused))
+	    {
+	      gpui_new_focus_frame (dpyinfo, ev.focused ? f : NULL);
+	      dpyinfo->focus_event_frame = ev.focused ? f : NULL;
+	      inev.kind = ev.focused ? FOCUS_IN_EVENT : FOCUS_OUT_EVENT;
+	      inev.timestamp = ev.timestamp_ms;
+	      XSETFRAME (inev.frame_or_window, f);
+	    }
+	  break;
+
+	default:
+	  break;
+	}
+
+      if (inev.kind != NO_EVENT)
+	{
+	  kbd_buffer_store_event_hold (&inev, hold_quit);
+	  count++;
+	}
+    }
+  unblock_input ();
+
+  return count;
+}
+
+static Lisp_Object
+gpui_menu_show (struct frame *f, int x, int y, int menuflags,
+		Lisp_Object title, const char **error_name)
+{
+  ((void) f);
+  ((void) x);
+  ((void) y);
+  ((void) menuflags);
+  ((void) title);
+  if (error_name)
+    *error_name = "GPUI menus are not yet implemented";
+  return Qnil;
+}
+
+static const char *
+gpui_get_string_resource (void *rdb, const char *name, const char *class)
+{
+  ((void) rdb);
+  ((void) name);
+  ((void) class);
+  return NULL;
+}
+
+static void
+gpui_flush (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_update_begin (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_update_end (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_frame_up_to_date (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_clear_frame (struct frame *f)
+{
+  mark_window_cursors_off (XWINDOW (FRAME_ROOT_WINDOW (f)));
+}
+
+static void
+gpui_clear_frame_area (struct frame *f, int x, int y, int width, int height)
+{
+  ((void) f);
+  ((void) x);
+  ((void) y);
+  ((void) width);
+  ((void) height);
+}
+
+static void
+gpui_clear_under_internal_border (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_draw_glyph_string (struct glyph_string *s)
+{
+  ((void) s);
+}
+
+static void
+gpui_draw_window_cursor (struct window *w, struct glyph_row *glyph_row,
+			 int x, int y, enum text_cursor_kinds cursor_type,
+			 int cursor_width, bool on_p, bool active_p)
+{
+  ((void) w);
+  ((void) glyph_row);
+  ((void) x);
+  ((void) y);
+  ((void) cursor_type);
+  ((void) cursor_width);
+  ((void) on_p);
+  ((void) active_p);
+}
+
+static void
+gpui_draw_vertical_window_border (struct window *w, int x, int y_0, int y_1)
+{
+  ((void) w);
+  ((void) x);
+  ((void) y_0);
+  ((void) y_1);
+}
+
+static void
+gpui_draw_window_divider (struct window *w, int x_0, int x_1,
+			  int y_0, int y_1)
+{
+  ((void) w);
+  ((void) x_0);
+  ((void) x_1);
+  ((void) y_0);
+  ((void) y_1);
+}
+
+static void
+gpui_draw_fringe_bitmap (struct window *w, struct glyph_row *row,
+			 struct draw_fringe_bitmap_params *p)
+{
+  ((void) w);
+  ((void) row);
+  ((void) p);
+}
+
+static void
+gpui_define_fringe_bitmap (int which, unsigned short *bits, int h, int wd)
+{
+  ((void) which);
+  ((void) bits);
+  ((void) h);
+  ((void) wd);
+}
+
+static void
+gpui_destroy_fringe_bitmap (int which)
+{
+  ((void) which);
+}
+
+static void
+gpui_define_frame_cursor (struct frame *f, Emacs_Cursor cursor)
+{
+  ((void) f);
+  ((void) cursor);
+}
+
+static void
+gpui_ring_bell (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_show_hourglass (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_hide_hourglass (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_free_pixmap (struct frame *f, Emacs_Pixmap pixmap)
+{
+  ((void) f);
+  gpui_image_free (pixmap);
+}
+
+static Lisp_Object
+gpui_new_font (struct frame *f, Lisp_Object font_object, int fontset)
+{
+  struct font *font = XFONT_OBJECT (font_object);
+  int ascent, descent;
+
+  if (fontset < 0)
+    fontset = fontset_from_font (font_object);
+  FRAME_FONTSET (f) = fontset;
+
+  if (FRAME_FONT (f) == font)
+    return font_object;
+
+  FRAME_FONT (f) = font;
+  FRAME_BASELINE_OFFSET (f) = font->baseline_offset;
+  FRAME_COLUMN_WIDTH (f) = font->average_width;
+  get_font_ascent_descent (font, &ascent, &descent);
+  FRAME_LINE_HEIGHT (f) = ascent + descent;
+
+  if (FRAME_GPUI_WINDOW (f) && !FRAME_TOOLTIP_P (f))
+    adjust_frame_size (f, FRAME_COLS (f) * FRAME_COLUMN_WIDTH (f),
+		       FRAME_LINES (f) * FRAME_LINE_HEIGHT (f),
+		       3, false, Qfont);
+
+  return font_object;
+}
+
+static void
+gpui_default_font_parameter (struct frame *f, Lisp_Object parms)
+{
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  Lisp_Object font_param = gui_display_get_arg (dpyinfo, parms, Qfont,
+						NULL, NULL, RES_TYPE_STRING);
+  Lisp_Object font = Qnil;
+
+  if (BASE_EQ (font_param, Qunbound))
+    font_param = Qnil;
+
+  font = (!NILP (font_param)
+	  ? font_param
+	  : gui_display_get_arg (dpyinfo, parms, Qfont,
+				 "font", "Font", RES_TYPE_STRING));
+
+  if (!FONTP (font) && !STRINGP (font))
+    {
+      font = font_open_by_name (f, build_unibyte_string ("monospace-14"));
+      if (NILP (font))
+	error ("No suitable font was found");
+    }
+
+  gui_default_parameter (f, parms, Qfont, font, "font", "Font",
+			 RES_TYPE_STRING);
+}
+
+int
+gpui_get_color (const char *name, Emacs_Color *color)
+{
+  unsigned short r16, g16, b16;
+
+  if (!name)
+    return 1;
+
+  if (parse_color_spec (name, &r16, &g16, &b16))
+    {
+      color->pixel = RGB_TO_ULONG (r16 / 256, g16 / 256, b16 / 256);
+      color->red = r16;
+      color->green = g16;
+      color->blue = b16;
+      return 0;
+    }
+
+  if (x_display_list && !NILP (x_display_list->color_map))
+    {
+      for (Lisp_Object tem = x_display_list->color_map;
+	   CONSP (tem); tem = XCDR (tem))
+	{
+	  Lisp_Object col = XCAR (tem);
+	  if (CONSP (col) && !xstrcasecmp (SSDATA (XCAR (col)), name))
+	    {
+	      unsigned long clr = (unsigned long) XFIXNUM (XCDR (col));
+	      color->pixel = clr;
+	      color->red = RED_FROM_ULONG (clr) * 257;
+	      color->green = GREEN_FROM_ULONG (clr) * 257;
+	      color->blue = BLUE_FROM_ULONG (clr) * 257;
+	      return 0;
+	    }
+	}
+    }
+
+  static const struct
+  {
+    const char *name;
+    unsigned char r, g, b;
+  } fallback_colors[] = {
+    { "black", 0, 0, 0 },
+    { "white", 255, 255, 255 },
+    { "grey", 190, 190, 190 },
+    { "gray", 190, 190, 190 },
+    { "grey75", 191, 191, 191 },
+    { "red", 255, 0, 0 },
+    { "green", 0, 255, 0 },
+    { "blue", 0, 0, 255 },
+  };
+
+  for (size_t i = 0; i < countof (fallback_colors); i++)
+    if (!xstrcasecmp (fallback_colors[i].name, name))
+      {
+	color->pixel = RGB_TO_ULONG (fallback_colors[i].r,
+				     fallback_colors[i].g,
+				     fallback_colors[i].b);
+	color->red = fallback_colors[i].r * 257;
+	color->green = fallback_colors[i].g * 257;
+	color->blue = fallback_colors[i].b * 257;
+	return 0;
+      }
+
+  return 1;
+}
+
+static bool
+gpui_defined_color (struct frame *f, const char *color_name,
+		    Emacs_Color *color_def, bool alloc, bool makeIndex)
+{
+  ((void) f);
+  ((void) alloc);
+  ((void) makeIndex);
+
+  if (gpui_get_color (color_name, color_def) == 0)
+    return true;
+
+  return false;
+}
+
+static void
+gpui_query_frame_background_color (struct frame *f, Emacs_Color *bgcolor)
+{
+  unsigned long pixel = FRAME_BACKGROUND_PIXEL (f);
+  bgcolor->pixel = pixel;
+  bgcolor->red = RED_FROM_ULONG (pixel) * 257;
+  bgcolor->green = GREEN_FROM_ULONG (pixel) * 257;
+  bgcolor->blue = BLUE_FROM_ULONG (pixel) * 257;
+}
+
+static void
+gpui_set_window_size (struct frame *f, bool change_gravity,
+		      int width, int height)
+{
+  ((void) change_gravity);
+
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_resize_window (FRAME_GPUI_WINDOW (f), width, height);
+
+  SET_FRAME_GARBAGED (f);
+}
+
+static void
+gpui_set_frame_offset (struct frame *f, int x, int y, int change_gravity)
+{
+  ((void) f);
+  ((void) x);
+  ((void) y);
+  ((void) change_gravity);
+}
+
+void
+gpui_set_frame_visible_invisible (struct frame *f, bool invisible)
+{
+  if (invisible)
+    gpui_unvisualize_frame (f);
+  else
+    gpui_visualize_frame (f);
+}
+
+void
+gpui_iconify_frame (struct frame *f)
+{
+  if (FRAME_ICONIFIED_P (f))
+    return;
+  SET_FRAME_VISIBLE (f, false);
+  SET_FRAME_ICONIFIED (f, true);
+}
+
+void
+gpui_visualize_frame (struct frame *f)
+{
+  if (!FRAME_VISIBLE_P (f))
+    {
+      SET_FRAME_VISIBLE (f, true);
+      SET_FRAME_ICONIFIED (f, false);
+    }
+}
+
+void
+gpui_unvisualize_frame (struct frame *f)
+{
+  if (FRAME_VISIBLE_P (f))
+    SET_FRAME_VISIBLE (f, false);
+}
+
+static void
+gpui_focus_frame (struct frame *f, bool noactivate)
+{
+  ((void) noactivate);
+
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_focus_window (FRAME_GPUI_WINDOW (f));
+}
+
+static void
+gpui_frame_rehighlight (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_frame_raise_lower (struct frame *f, bool raise_flag)
+{
+  if (raise_flag && FRAME_GPUI_WINDOW (f))
+    gpui_rust_focus_window (FRAME_GPUI_WINDOW (f));
+}
+
+static Lisp_Object
+gpui_get_focus_frame (struct frame *f)
+{
+  struct frame *focus = FRAME_DISPLAY_INFO (f)->focused_frame;
+  Lisp_Object lisp_focus;
+
+  if (!focus)
+    return Qnil;
+  XSETFRAME (lisp_focus, focus);
+  return lisp_focus;
+}
+
+static void
+gpui_mouse_position (struct frame **fp, int insist, Lisp_Object *bar_window,
+		     enum scroll_bar_part *part, Lisp_Object *x,
+		     Lisp_Object *y, Time *timestamp)
+{
+  ((void) insist);
+  ((void) bar_window);
+  ((void) part);
+  ((void) x);
+  ((void) y);
+  ((void) timestamp);
+  *fp = NULL;
+}
+
+void
+frame_set_mouse_pixel_position (struct frame *f, int pix_x, int pix_y)
+{
+  ((void) f);
+  ((void) pix_x);
+  ((void) pix_y);
+}
+
+void
+gpui_set_name (struct frame *f, Lisp_Object name, bool explicit)
+{
+  ((void) explicit);
+  if (STRINGP (name) && FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_title (FRAME_GPUI_WINDOW (f),
+				SSDATA (ENCODE_UTF_8 (name)));
+}
+
+static void
+gpui_implicitly_set_name (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
+{
+  ((void) oldval);
+  if (EQ (f->name, arg))
+    return;
+  fset_name (f, arg);
+  if (NILP (f->title))
+    gpui_set_name (f, arg, false);
+}
+
+static void
+gpui_condemn_scroll_bars (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_redeem_scroll_bar (struct window *w)
+{
+  ((void) w);
+}
+
+static void
+gpui_judge_scroll_bars (struct frame *f)
+{
+  ((void) f);
+}
+
+static void
+gpui_set_vertical_scroll_bar (struct window *w, int portion,
+			      int whole, int position)
+{
+  ((void) w);
+  ((void) portion);
+  ((void) whole);
+  ((void) position);
+}
+
+static void
+gpui_set_horizontal_scroll_bar (struct window *w, int portion,
+				int whole, int position)
+{
+  ((void) w);
+  ((void) portion);
+  ((void) whole);
+  ((void) position);
+}
+
+static void
+gpui_set_scroll_bar_default_width (struct frame *f)
+{
+  int wid = FRAME_COLUMN_WIDTH (f);
+  FRAME_CONFIG_SCROLL_BAR_WIDTH (f) = max (wid * 2, 16);
+  FRAME_CONFIG_SCROLL_BAR_COLS (f)
+    = (FRAME_CONFIG_SCROLL_BAR_WIDTH (f) + wid - 1) / wid;
+}
+
+static void
+gpui_set_scroll_bar_default_height (struct frame *f)
+{
+  int ht = FRAME_LINE_HEIGHT (f);
+  FRAME_CONFIG_SCROLL_BAR_HEIGHT (f) = max (ht, 16);
+  FRAME_CONFIG_SCROLL_BAR_LINES (f) = 1;
+}
+
+void
+gpui_free_frame_resources (struct frame *f)
+{
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
+
+  check_window_system (f);
+  block_input ();
+
+  free_frame_faces (f);
+
+  if (dpyinfo)
+    {
+      if (f == dpyinfo->highlight_frame)
+	dpyinfo->highlight_frame = NULL;
+      if (f == dpyinfo->focused_frame)
+	dpyinfo->focused_frame = NULL;
+      if (f == dpyinfo->last_mouse_motion_frame)
+	dpyinfo->last_mouse_motion_frame = NULL;
+      if (f == dpyinfo->last_mouse_frame)
+	dpyinfo->last_mouse_frame = NULL;
+      if (f == dpyinfo->focus_event_frame)
+	dpyinfo->focus_event_frame = NULL;
+    }
+
+  if (f == hlinfo->mouse_face_mouse_frame)
+    reset_mouse_highlight (hlinfo);
+
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_destroy_window (FRAME_GPUI_WINDOW (f));
+
+  xfree (FRAME_OUTPUT_DATA (f));
+  FRAME_OUTPUT_DATA (f) = NULL;
+
+  unblock_input ();
+}
+
+static void
+gpui_delete_window (struct frame *f)
+{
+  gpui_free_frame_resources (f);
+}
+
+static void
+gpui_delete_terminal (struct terminal *terminal)
+{
+  struct gpui_display_info *dpyinfo = terminal->display_info.gpui;
+
+  if (gpui_event_fd >= 0)
+    delete_keyboard_wait_descriptor (gpui_event_fd);
+
+  if (dpyinfo)
+    {
+      if (x_display_list == dpyinfo)
+	x_display_list = dpyinfo->next;
+      else
+	{
+	  for (struct gpui_display_info *p = x_display_list; p; p = p->next)
+	    if (p->next == dpyinfo)
+	      {
+		p->next = dpyinfo->next;
+		break;
+	      }
+	}
+      xfree (dpyinfo->bitmaps);
+      xfree (dpyinfo);
+    }
+
+  terminal->display_info.gpui = NULL;
+  delete_terminal_internal (terminal);
+}
+
+void
+mark_gpui_display (void)
+{
+  for (struct gpui_display_info *dpyinfo = x_display_list;
+       dpyinfo; dpyinfo = dpyinfo->next)
+    {
+      mark_object (dpyinfo->name_list_element);
+      mark_object (dpyinfo->color_map);
+      mark_object (dpyinfo->rdb);
+      mark_object (dpyinfo->default_name);
+      mark_object (dpyinfo->mouse_highlight.mouse_face_window);
+      mark_object (dpyinfo->mouse_highlight.mouse_face_overlay);
+    }
+}
+
+void *
+gpui_image_new (int width, int height, bool mono_p)
+{
+  if (width <= 0 || height <= 0)
+    return NULL;
+
+  struct gpui_image *img = xmalloc (sizeof *img);
+  img->width = width;
+  img->height = height;
+  img->mono_p = mono_p;
+  img->pixels = xcalloc ((size_t) width * (size_t) height, sizeof *img->pixels);
+  return img;
+}
+
+void
+gpui_image_free (void *ptr)
+{
+  struct gpui_image *img = ptr;
+  if (!img)
+    return;
+  xfree (img->pixels);
+  xfree (img);
+}
+
+unsigned long
+gpui_get_pixel (void *ptr, int x, int y)
+{
+  struct gpui_image *img = ptr;
+  if (!img || x < 0 || y < 0 || x >= img->width || y >= img->height)
+    return 0;
+  return img->pixels[(size_t) y * (size_t) img->width + (size_t) x];
+}
+
+void
+gpui_put_pixel (void *ptr, int x, int y, unsigned long pixel)
+{
+  struct gpui_image *img = ptr;
+  if (!img || x < 0 || y < 0 || x >= img->width || y >= img->height)
+    return;
+  img->pixels[(size_t) y * (size_t) img->width + (size_t) x]
+    = (uint32_t) pixel;
+}
+
+ptrdiff_t
+gpui_image_size_in_bytes (void *ptr)
+{
+  struct gpui_image *img = ptr;
+  if (!img)
+    return 0;
+  return (ptrdiff_t) img->width * (ptrdiff_t) img->height
+    * (ptrdiff_t) sizeof *img->pixels;
+}
+
+static struct redisplay_interface gpui_redisplay_interface =
+  {
+    gpui_frame_parm_handlers,
+    gui_produce_glyphs,
+    gui_write_glyphs,
+    gui_insert_glyphs,
+    gui_clear_end_of_line,
+    NULL, /* scroll_run_hook */
+    NULL, /* after_update_window_line_hook */
+    NULL, /* update_window_begin_hook */
+    NULL, /* update_window_end_hook */
+    gpui_flush,
+    gui_clear_window_mouse_face,
+    gui_get_glyph_overhangs,
+    gui_fix_overlapping_area,
+    gpui_draw_fringe_bitmap,
+    gpui_define_fringe_bitmap,
+    gpui_destroy_fringe_bitmap,
+    NULL, /* compute_glyph_string_overhangs */
+    gpui_draw_glyph_string,
+    gpui_define_frame_cursor,
+    gpui_clear_frame_area,
+    gpui_clear_under_internal_border,
+    gpui_draw_window_cursor,
+    gpui_draw_vertical_window_border,
+    gpui_draw_window_divider,
+    NULL, /* shift_glyphs_for_insert */
+    gpui_show_hourglass,
+    gpui_hide_hourglass,
+    gpui_default_font_parameter,
+  };
+
+struct gpui_display_info *
+gpui_term_init (void)
+{
+  if (!gpui_rust_wait_ready (5000))
+    fatal ("Timed out waiting for GPUI application thread");
+
+  block_input ();
+
+  Fset_input_interrupt_mode (Qt);
+  baud_rate = 19200;
+
+  struct gpui_display_info *dpyinfo = xzalloc (sizeof *dpyinfo);
+
+  Lisp_Object color_file = Fexpand_file_name (build_string ("rgb.txt"),
+					      Vdata_directory);
+  if (!NILP (Ffile_exists_p (color_file)))
+    dpyinfo->color_map = Fx_load_color_file (color_file);
+  else
+    dpyinfo->color_map = Qnil;
+
+  dpyinfo->next = x_display_list;
+  x_display_list = dpyinfo;
+
+  dpyinfo->n_planes = 24;
+  dpyinfo->color_p = 1;
+  dpyinfo->resx = 96.0;
+  dpyinfo->resy = 96.0;
+  dpyinfo->smallest_font_height = 1;
+  dpyinfo->smallest_char_width = 1;
+  dpyinfo->name_list_element = Fcons (build_string ("gpui"), Qnil);
+  dpyinfo->default_name = build_string ("gpui");
+  dpyinfo->rdb = Qnil;
+
+  struct terminal *terminal
+    = create_terminal (output_gpui, &gpui_redisplay_interface);
+
+  terminal->display_info.gpui = dpyinfo;
+  dpyinfo->terminal = terminal;
+  terminal->kboard = allocate_kboard (Qgpui);
+
+  terminal->iconify_frame_hook = gpui_iconify_frame;
+  terminal->focus_frame_hook = gpui_focus_frame;
+  terminal->ring_bell_hook = gpui_ring_bell;
+  terminal->frame_visible_invisible_hook = gpui_set_frame_visible_invisible;
+  terminal->set_frame_offset_hook = gpui_set_frame_offset;
+  terminal->delete_terminal_hook = gpui_delete_terminal;
+  terminal->get_string_resource_hook = gpui_get_string_resource;
+  terminal->menu_show_hook = gpui_menu_show;
+  terminal->set_new_font_hook = gpui_new_font;
+  terminal->defined_color_hook = gpui_defined_color;
+  terminal->set_window_size_hook = gpui_set_window_size;
+  terminal->read_socket_hook = gpui_read_socket;
+  terminal->implicit_set_name_hook = gpui_implicitly_set_name;
+  terminal->mouse_position_hook = gpui_mouse_position;
+  terminal->delete_frame_hook = gpui_delete_window;
+  terminal->frame_up_to_date_hook = gpui_frame_up_to_date;
+  terminal->clear_frame_hook = gpui_clear_frame;
+  terminal->set_vertical_scroll_bar_hook = gpui_set_vertical_scroll_bar;
+  terminal->set_horizontal_scroll_bar_hook = gpui_set_horizontal_scroll_bar;
+  terminal->set_scroll_bar_default_height_hook
+    = gpui_set_scroll_bar_default_height;
+  terminal->set_scroll_bar_default_width_hook
+    = gpui_set_scroll_bar_default_width;
+  terminal->judge_scroll_bars_hook = gpui_judge_scroll_bars;
+  terminal->condemn_scroll_bars_hook = gpui_condemn_scroll_bars;
+  terminal->redeem_scroll_bar_hook = gpui_redeem_scroll_bar;
+  terminal->update_begin_hook = gpui_update_begin;
+  terminal->update_end_hook = gpui_update_end;
+  terminal->frame_rehighlight_hook = gpui_frame_rehighlight;
+  terminal->query_frame_background_color = gpui_query_frame_background_color;
+  terminal->free_pixmap = gpui_free_pixmap;
+  terminal->frame_raise_lower_hook = gpui_frame_raise_lower;
+  terminal->get_focus_frame = gpui_get_focus_frame;
+
+  if (current_kboard == initial_kboard)
+    current_kboard = terminal->kboard;
+
+  terminal->kboard->reference_count++;
+  terminal->reference_count++;
+  terminal->name = xstrdup ("gpui");
+
+  if (gpui_event_fd >= 0)
+    add_keyboard_wait_descriptor (gpui_event_fd);
+
+  gui_init_fringe (terminal->rif);
+
+  unblock_input ();
+
+  return dpyinfo;
+}
+
+void
+syms_of_gpuiterm (void)
+{
+  DEFVAR_BOOL ("x-use-underline-position-properties",
+	       x_use_underline_position_properties,
+     doc: /* SKIP: real doc in xterm.c.  */);
+  x_use_underline_position_properties = true;
+
+  DEFVAR_BOOL ("x-underline-at-descent-line",
+	       x_underline_at_descent_line,
+     doc: /* SKIP: real doc in xterm.c.  */);
+  x_underline_at_descent_line = false;
+
+  DEFVAR_LISP ("x-toolkit-scroll-bars", Vx_toolkit_scroll_bars,
+     doc: /* SKIP: real doc in xterm.c.  */);
+  Vx_toolkit_scroll_bars = Qnil;
+
+  Fprovide (Qgpui, Qnil);
+}

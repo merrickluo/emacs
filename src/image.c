@@ -193,6 +193,26 @@ typedef struct haiku_bitmap_record Bitmap_Record;
 
 #endif
 
+#ifdef HAVE_GPUI
+typedef struct gpui_bitmap_record Bitmap_Record;
+
+#define GET_PIXEL(ximg, x, y) gpui_get_pixel (ximg, x, y)
+#define PUT_PIXEL(ximg, x, y, pixel) gpui_put_pixel (ximg, x, y, pixel)
+#define NO_PIXMAP 0
+
+#define PIX_MASK_RETAIN	0
+#define PIX_MASK_DRAW	1
+
+#define RGB_TO_ULONG(r, g, b) (((r) << 16) | ((g) << 8) | (b))
+#define RED_FROM_ULONG(color)	(((color) >> 16) & 0xff)
+#define GREEN_FROM_ULONG(color)	(((color) >> 8) & 0xff)
+#define BLUE_FROM_ULONG(color)	((color) & 0xff)
+#define RED16_FROM_ULONG(color)		(RED_FROM_ULONG (color) * 0x101)
+#define GREEN16_FROM_ULONG(color)	(GREEN_FROM_ULONG (color) * 0x101)
+#define BLUE16_FROM_ULONG(color)	(BLUE_FROM_ULONG (color) * 0x101)
+
+#endif
+
 #ifdef HAVE_ANDROID
 #include "androidterm.h"
 
@@ -719,6 +739,26 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
     }
 #endif
 
+#ifdef HAVE_GPUI
+  void *bitmap;
+  int bytes_per_line, x, y;
+
+  bitmap = gpui_image_new (width, height, false);
+  if (!bitmap)
+    return -1;
+
+  bytes_per_line = (width + 7) / 8;
+  for (y = 0; y < height; y++)
+    {
+      for (x = 0; x < width; x++)
+	PUT_PIXEL (bitmap, x, y,
+		   ((bits[x / 8] >> (x % 8)) & 1
+		    ? f->foreground_pixel
+		    : f->background_pixel));
+      bits += bytes_per_line;
+    }
+#endif
+
   id = image_allocate_bitmap_record (f);
 
 #ifdef HAVE_NS
@@ -739,6 +779,11 @@ image_create_bitmap_from_data (struct frame *f, char *bits,
     = f->foreground_pixel & 0xffffffff;
   dpyinfo->bitmaps[id - 1].stipple_background
     = f->background_pixel & 0xffffffff;
+#endif
+
+#ifdef HAVE_GPUI
+  dpyinfo->bitmaps[id - 1].img = bitmap;
+  dpyinfo->bitmaps[id - 1].depth = 1;
 #endif
 
   dpyinfo->bitmaps[id - 1].file = NULL;
@@ -778,7 +823,7 @@ typedef int image_fd;
 #endif /* defined HAVE_ANDROID && !defined ANDROID_STUBIFY */
 
 #if defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_PGTK	\
-  || defined HAVE_ANDROID || defined HAVE_NTGUI
+  || defined HAVE_ANDROID || defined HAVE_NTGUI || defined HAVE_GPUI
 static char *slurp_file (image_fd, ptrdiff_t *);
 static Lisp_Object image_find_image_fd (Lisp_Object, image_fd *);
 static bool xbm_read_bitmap_data (struct frame *, char *, char *,
@@ -1052,6 +1097,11 @@ image_create_bitmap_from_file (struct frame *f, Lisp_Object file)
   return id;
 #endif
 
+#ifdef HAVE_GPUI
+  ((void) dpyinfo);
+  return -1;
+#endif
+
 #ifdef HAVE_ANDROID
 #ifdef ANDROID_STUBIFY
   ((void) dpyinfo);
@@ -1176,6 +1226,10 @@ free_bitmap_record (Display_Info *dpyinfo, Bitmap_Record *bm)
 
   if (bm->stipple_bits)
     xfree (bm->stipple_bits);
+#endif
+
+#ifdef HAVE_GPUI
+  gpui_image_free (bm->img);
 #endif
 
   if (bm->file)
@@ -1393,7 +1447,7 @@ struct image_type
 #if defined HAVE_RSVG || defined HAVE_PNG || defined HAVE_GIF || \
   defined HAVE_TIFF || defined HAVE_JPEG || defined HAVE_XPM || \
   defined HAVE_NS || defined HAVE_HAIKU || defined HAVE_PGTK || \
-  defined HAVE_WEBP || defined HAVE_ANDROID
+  defined HAVE_WEBP || defined HAVE_ANDROID || defined HAVE_GPUI
 # ifdef WINDOWSNT
 #  define IMAGE_TYPE_INIT(f) f
 # else
@@ -2586,6 +2640,11 @@ image_size_in_bytes (struct image *img)
     size += BBitmap_bytes_length (img->pixmap);
   if (img->mask)
     size += BBitmap_bytes_length (img->mask);
+#elif defined HAVE_GPUI
+  if (img->pixmap)
+    size += gpui_image_size_in_bytes (img->pixmap);
+  if (img->mask)
+    size += gpui_image_size_in_bytes (img->mask);
 #endif
 
   return size;
@@ -4176,6 +4235,30 @@ image_create_x_image_and_pixmap_1 (struct frame *f, int width, int height, int d
   return 1;
 #endif
 
+#ifdef HAVE_GPUI
+  if (depth == 0)
+    depth = 24;
+
+  if (depth != 24 && depth != 1)
+    {
+      *pimg = NULL;
+      image_error ("Invalid image bit depth specified");
+      return 0;
+    }
+
+  *pixmap = gpui_image_new (width, height, depth == 1);
+
+  if (*pixmap == NO_PIXMAP)
+    {
+      *pimg = NULL;
+      image_error ("Unable to create pixmap");
+      return false;
+    }
+
+  *pimg = *pixmap;
+  return 1;
+#endif
+
 #ifdef HAVE_NTGUI
 
   BITMAPINFOHEADER *header;
@@ -4291,11 +4374,11 @@ image_destroy_x_image (Emacs_Pix_Container pimg)
   eassert (input_blocked_p ());
   if (pimg)
     {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
+#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_GPUI
       /* On these systems, Emacs_Pix_Containers always point to the same
 	 data as pixmaps in `struct image', and therefore must never be
 	 freed separately.  */
-#endif	/* USE_CAIRO || HAVE_HAIKU || HAVE_NS */
+#endif	/* USE_CAIRO || HAVE_HAIKU || HAVE_NS || HAVE_GPUI */
 #ifdef HAVE_NTGUI
       /* Data will be freed by DestroyObject.  */
       pimg->data = NULL;
@@ -4314,7 +4397,7 @@ static void
 gui_put_x_image (struct frame *f, Emacs_Pix_Container pimg,
                  Emacs_Pixmap pixmap, int width, int height)
 {
-#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS
+#if defined USE_CAIRO || defined HAVE_HAIKU || defined HAVE_NS || defined HAVE_GPUI
   eassert (pimg == pixmap);
 #elif defined HAVE_X_WINDOWS
   GC gc;
@@ -4430,7 +4513,7 @@ image_unget_x_image_or_dc (struct image *img, bool mask_p,
 static Emacs_Pix_Container
 image_get_x_image (struct frame *f, struct image *img, bool mask_p)
 {
-#if defined USE_CAIRO || defined (HAVE_HAIKU)
+#if defined USE_CAIRO || defined (HAVE_HAIKU) || defined (HAVE_GPUI)
   return !mask_p ? img->pixmap : img->mask;
 #elif defined HAVE_X_WINDOWS || defined HAVE_ANDROID
   XImage *ximg_in_img = !mask_p ? img->ximg : img->mask_img;
@@ -5088,6 +5171,21 @@ Create_Pixmap_From_Bitmap_Data (struct frame *f, struct image *img, char *data,
   img->pixmap = ns_image_from_XBM (data, img->width, img->height, fg, bg);
 #elif defined HAVE_HAIKU
   img->pixmap = BBitmap_new (img->width, img->height, 0);
+
+  if (img->pixmap)
+    {
+      int bytes_per_line = (img->width + 7) / 8;
+
+      for (int y = 0; y < img->height; y++)
+	{
+	  for (int x = 0; x < img->width; x++)
+	    PUT_PIXEL (img->pixmap, x, y,
+		       (data[x / 8] >> (x % 8)) & 1 ? fg : bg);
+	  data += bytes_per_line;
+	}
+    }
+#elif defined HAVE_GPUI
+  img->pixmap = gpui_image_new (img->width, img->height, false);
 
   if (img->pixmap)
     {
@@ -5950,7 +6048,7 @@ examples.  */)
  ***********************************************************************/
 
 #if defined (HAVE_XPM) || defined (HAVE_NS) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_GPUI)
 
 static bool xpm_image_p (Lisp_Object object);
 static bool xpm_load (struct frame *f, struct image *img);
@@ -5981,7 +6079,7 @@ static bool xpm_load (struct frame *f, struct image *img);
 #endif /* HAVE_XPM */
 
 #if defined HAVE_XPM || defined USE_CAIRO || defined HAVE_NS	\
-  || defined HAVE_HAIKU || defined HAVE_ANDROID
+  || defined HAVE_HAIKU || defined HAVE_ANDROID || defined HAVE_GPUI
 
 /* Indices of image specification fields in xpm_format, below.  */
 
@@ -6002,7 +6100,7 @@ enum xpm_keyword_index
 };
 
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_GPUI
 /* Vector of image_keyword structures describing the format
    of valid XPM image specifications.  */
 
@@ -6243,7 +6341,7 @@ init_xpm_functions (void)
 #endif /* WINDOWSNT */
 
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_GPUI
 /* Value is true if COLOR_SYMBOLS is a valid color symbols list
    for XPM images.  Such a list must consist of conses whose car and
    cdr are strings.  */
@@ -6655,7 +6753,8 @@ xpm_load (struct frame *f, struct image *img)
   || (defined HAVE_NS && !defined HAVE_XPM)	\
   || (defined HAVE_HAIKU && !defined HAVE_XPM)  \
   || (defined HAVE_PGTK && !defined HAVE_XPM)	\
-  || (defined HAVE_ANDROID && !defined HAVE_XPM)
+  || (defined HAVE_ANDROID && !defined HAVE_XPM)	\
+  || (defined HAVE_GPUI && !defined HAVE_XPM)
 
 /* XPM support functions for NS, Haiku and Android where libxpm is not
    available, and for Cairo.  Only XPM version 3 (without any
@@ -7420,7 +7519,7 @@ lookup_rgb_color (struct frame *f, int r, int g, int b)
 #ifdef HAVE_NTGUI
   return PALETTERGB (r >> 8, g >> 8, b >> 8);
 #elif defined USE_CAIRO || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+  || defined HAVE_ANDROID || defined HAVE_GPUI
   return RGB_TO_ULONG (r >> 8, g >> 8, b >> 8);
 #else
   xsignal1 (Qfile_error,
@@ -7494,7 +7593,7 @@ image_to_emacs_colors (struct frame *f, struct image *img, bool rgb_p)
   for (y = 0; y < img->height; ++y)
     {
 #if !defined USE_CAIRO && !defined HAVE_NS && !defined HAVE_HAIKU	\
-  && !defined HAVE_ANDROID
+  && !defined HAVE_ANDROID && !defined HAVE_GPUI
       Emacs_Color *row = p;
       for (x = 0; x < img->width; ++x, ++p)
 	p->pixel = GET_PIXEL (ximg, x, y);
@@ -7745,7 +7844,7 @@ image_edge_detection (struct frame *f, struct image *img,
 
 
 #if defined HAVE_X_WINDOWS || defined USE_CAIRO || defined HAVE_HAIKU	\
-  || defined HAVE_ANDROID
+  || defined HAVE_ANDROID || defined HAVE_GPUI
 
 static void
 image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
@@ -7782,6 +7881,14 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
   XFreeGC (dpy, gc);
 #elif HAVE_HAIKU
   be_draw_cross_on_pixmap (pixmap, x, y, width, height, color);
+#elif HAVE_GPUI
+  ((void) f);
+  ((void) pixmap);
+  ((void) x);
+  ((void) y);
+  ((void) width);
+  ((void) height);
+  ((void) color);
 #elif HAVE_ANDROID
 #ifndef ANDROID_STUBIFY
   struct android_gc *gc;
@@ -7840,17 +7947,18 @@ image_disable_image (struct frame *f, struct image *img)
 #ifndef HAVE_NTGUI
 #ifndef HAVE_NS  /* TODO: NS support, however this not needed for toolbars */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_ANDROID
+#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_ANDROID \
+  && !defined HAVE_GPUI
 #define CrossForeground(f) BLACK_PIX_DEFAULT (f)
 #define MaskForeground(f)  WHITE_PIX_DEFAULT (f)
-#else  /* USE_CAIRO || HAVE_HAIKU */
+#else  /* USE_CAIRO || HAVE_HAIKU || HAVE_ANDROID || HAVE_GPUI */
 #define CrossForeground(f) 0
 #define MaskForeground(f)  PIX_MASK_DRAW
-#endif	/* USE_CAIRO || HAVE_HAIKU */
+#endif	/* USE_CAIRO || HAVE_HAIKU || HAVE_ANDROID || HAVE_GPUI */
 
-#if !defined USE_CAIRO && !defined HAVE_HAIKU
+#if !defined USE_CAIRO && !defined HAVE_HAIKU && !defined HAVE_GPUI
       image_sync_to_pixmaps (f, img);
-#endif	/* !USE_CAIRO && !HAVE_HAIKU */
+#endif	/* !USE_CAIRO && !HAVE_HAIKU && !HAVE_GPUI */
       image_pixmap_draw_cross (f, img->pixmap, 0, 0, img->width, img->height,
 			       CrossForeground (f));
       if (img->mask)
@@ -11976,7 +12084,7 @@ imagemagick_load_image (struct frame *f, struct image *img,
 
 #if (defined (HAVE_MAGICKEXPORTIMAGEPIXELS)	     \
      || HAVE_DECL_MAGICKEXPORTIMAGEPIXELS)	     \
-  && ! defined (HAVE_NS) && ! defined (HAVE_HAIKU)
+  && ! defined (HAVE_NS) && ! defined (HAVE_HAIKU) && ! defined (HAVE_GPUI)
   if (imagemagick_render_type != 0)
     {
       /* Magicexportimage is normally faster than pixelpushing.  This
@@ -13499,7 +13607,7 @@ static struct image_type const image_types[] =
    IMAGE_TYPE_INIT (init_jpeg_functions) },
 #endif
 #if defined HAVE_XPM || defined HAVE_NS || defined HAVE_HAIKU	\
-  || defined HAVE_PGTK || defined HAVE_ANDROID
+  || defined HAVE_PGTK || defined HAVE_ANDROID || defined HAVE_GPUI
  { SYMBOL_INDEX (Qxpm), xpm_image_p, xpm_load, image_clear_image,
    IMAGE_TYPE_INIT (init_xpm_functions) },
 #endif
@@ -13675,7 +13783,7 @@ non-numeric, there is no explicit limit on the size of images.  */);
 
 #if defined (HAVE_XPM) || defined (HAVE_NS) \
   || defined (HAVE_HAIKU) || defined (HAVE_PGTK) \
-  || defined (HAVE_ANDROID)
+  || defined (HAVE_ANDROID) || defined (HAVE_GPUI)
   DEFSYM (Qxpm, "xpm");
   add_image_type (Qxpm);
 #endif

@@ -258,6 +258,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #ifdef HAVE_ANDROID
 #define GCGraphicsExposures 0
 #endif /* HAVE_ANDROID */
+
+#ifdef HAVE_GPUI
+#define GCGraphicsExposures 0
+#endif /* HAVE_GPUI */
 #endif /* HAVE_WINDOW_SYSTEM */
 
 #include "buffer.h"
@@ -571,8 +575,8 @@ x_free_gc (struct frame *f, Emacs_GC *gc)
 
 #endif  /* HAVE_NTGUI */
 
-#if defined (HAVE_NS) || defined (HAVE_HAIKU)
-/* NS and Haiku emulation of GCs */
+#if defined (HAVE_NS) || defined (HAVE_HAIKU) || defined (HAVE_GPUI)
+/* NS, Haiku, and GPUI emulation of GCs */
 
 static Emacs_GC *
 x_create_gc (struct frame *f,
