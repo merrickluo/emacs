@@ -1,15 +1,24 @@
+mod fonts;
+mod scene;
+
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::os::fd::RawFd;
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, QuitMode, Render, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, px, rgb, size,
+    KeyDownEvent, Keystroke, ParentElement, QuitMode, Render, Styled, Subscription, TextSystem,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, px, rgb, size,
+};
+
+use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
+use scene::{
+    ClipRect, GPUI_OP_FILL_RECT, GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE,
+    GpuiDrawOp, SceneOp, WindowScene, paint_scene, sanitize_line_text,
 };
 
 pub const GPUI_EVENT_NONE: u32 = 0;
@@ -65,6 +74,12 @@ enum GpuiCommand {
     FocusWindow {
         window_id: u64,
     },
+    CommitScene {
+        window_id: u64,
+        clear_all: bool,
+        clear_bg_rgb: u32,
+        ops: Vec<SceneOp>,
+    },
     Shutdown,
 }
 
@@ -79,6 +94,8 @@ struct RuntimeState {
     screen_width: AtomicI32,
     screen_height: AtomicI32,
     start_instant: Instant,
+    text_system: OnceLock<Arc<TextSystem>>,
+    fonts: Mutex<FontRegistry>,
 }
 
 static RUNTIME: OnceLock<RuntimeState> = OnceLock::new();
@@ -105,6 +122,8 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         screen_width: AtomicI32::new(1920),
         screen_height: AtomicI32::new(1080),
         start_instant: Instant::now(),
+        text_system: OnceLock::new(),
+        fonts: Mutex::new(FontRegistry::new()),
     };
 
     if RUNTIME.set(state).is_err() {
@@ -164,17 +183,28 @@ struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
     focus_handle: FocusHandle,
+    scene: WindowScene,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Render for EmacsWindowView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = self.window_id;
+        let ops = self.scene.ops.clone();
         div()
             .id(("emacs-gpui-frame", window_id))
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(self.bg_rgb))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_bounds, (), window, _cx| {
+                        paint_scene(&ops, window);
+                    },
+                )
+                .size_full(),
+            )
             .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _window, _cx| {
                 if let Some((code, modifiers, is_non_ascii)) = translate_keystroke(&event.keystroke)
                 {
@@ -379,6 +409,7 @@ async fn handle_commands(
                                     window_id,
                                     bg_rgb,
                                     focus_handle,
+                                    scene: WindowScene::default(),
                                     _subscriptions: vec![bounds_sub, active_sub],
                                 }
                             })
@@ -442,6 +473,22 @@ async fn handle_commands(
                     });
                 }
             }
+            GpuiCommand::CommitScene {
+                window_id,
+                clear_all,
+                clear_bg_rgb,
+                ops,
+            } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if clear_all {
+                            view.bg_rgb = clear_bg_rgb;
+                        }
+                        view.scene.apply_commit(clear_all, ops);
+                        cx.notify();
+                    });
+                }
+            }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |_, window, _| {
@@ -464,10 +511,10 @@ fn cstr_to_string(ptr: *const c_char, fallback: &str) -> String {
         .into_owned()
 }
 
-/// Minimal ABI version symbol for Phase 0/1 verification.
+/// Minimal ABI version symbol for Phase 0-2 verification.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_abi_version() -> u32 {
-    1
+    2
 }
 
 /// Initialize the GPUI IPC channel and eventfd. Returns the non-blocking
@@ -490,6 +537,7 @@ pub extern "C" fn gpui_rust_run_app() {
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
         .run(|cx: &mut App| {
+            let _ = rt.text_system.set(cx.text_system().clone());
             if let Some(display) = cx.primary_display() {
                 let b = display.bounds();
                 let w = f32::from(b.size.width).round() as i32;
@@ -682,6 +730,244 @@ pub extern "C" fn gpui_rust_shutdown() {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_family_count() -> usize {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return 0;
+    };
+    rt.fonts
+        .lock()
+        .map(|mut reg| reg.family_count(ts))
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_family_name(
+    index: usize,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> bool {
+    if buf.is_null() || buf_len == 0 {
+        return false;
+    }
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return false;
+    };
+    let Ok(mut reg) = rt.fonts.lock() else {
+        return false;
+    };
+    let Some(name) = reg.family_name(ts, index) else {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    let copy_len = bytes.len().min(buf_len - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), buf, copy_len);
+        *buf.add(copy_len) = 0;
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_open(
+    family: *const c_char,
+    weight: i32,
+    slant: i32,
+    pixel_size: f32,
+    out: *mut GpuiFontMetrics,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return false;
+    };
+    let requested = cstr_to_string(family, "monospace");
+    let Ok(mut reg) = rt.fonts.lock() else {
+        return false;
+    };
+    let Some(metrics) = reg.open_font(ts, &requested, weight, slant, pixel_size) else {
+        return false;
+    };
+    unsafe { *out = metrics };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_close(font_handle: u32) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    if let Ok(mut reg) = rt.fonts.lock() {
+        reg.close_font(font_handle);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_has_char(font_handle: u32, codepoint: u32) -> bool {
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return false;
+    };
+    rt.fonts
+        .lock()
+        .map(|mut reg| reg.has_char(ts, font_handle, codepoint))
+        .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_text_extents(
+    font_handle: u32,
+    codepoints: *const u32,
+    count: usize,
+    out: *mut GpuiGlyphExtents,
+) {
+    if out.is_null() {
+        return;
+    }
+    let slice = if count > 0 && !codepoints.is_null() {
+        unsafe { std::slice::from_raw_parts(codepoints, count) }
+    } else {
+        &[]
+    };
+    let extents = match (runtime(), runtime().and_then(|rt| rt.text_system.get())) {
+        (Some(rt), Some(ts)) => rt
+            .fonts
+            .lock()
+            .map(|mut reg| reg.text_extents(ts, font_handle, slice))
+            .unwrap_or_default(),
+        _ => GpuiGlyphExtents {
+            width: (count as i32) * 8,
+            lbearing: 0,
+            rbearing: (count as i32) * 8,
+            ascent: 12,
+            descent: 4,
+        },
+    };
+    unsafe { *out = extents };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_commit_ops(
+    window_id: u64,
+    clear_all: bool,
+    clear_bg_rgb: u32,
+    ops_ptr: *const GpuiDrawOp,
+    op_count: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    if window_id == 0 {
+        return;
+    }
+
+    let raw_ops = if op_count > 0 && !ops_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(ops_ptr, op_count) }
+    } else {
+        &[]
+    };
+    let text_buf = if text_len > 0 && !text_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(text_ptr, text_len) }
+    } else {
+        &[]
+    };
+
+    let mut scene_ops = Vec::with_capacity(raw_ops.len());
+    {
+        let reg = rt.fonts.lock().ok();
+        for op in raw_ops {
+            let clip = if op.has_clip != 0 {
+                Some(ClipRect {
+                    x: op.clip_x,
+                    y: op.clip_y,
+                    w: op.clip_w,
+                    h: op.clip_h,
+                })
+            } else {
+                None
+            };
+            match op.kind {
+                GPUI_OP_FILL_RECT => scene_ops.push(SceneOp::FillRect {
+                    x: op.x,
+                    y: op.y,
+                    w: op.width,
+                    h: op.height,
+                    color_rgb: op.color_rgb,
+                    clip,
+                }),
+                GPUI_OP_STROKE_RECT => scene_ops.push(SceneOp::StrokeRect {
+                    x: op.x,
+                    y: op.y,
+                    w: op.width,
+                    h: op.height,
+                    thickness: op.thickness,
+                    color_rgb: op.color_rgb,
+                    clip,
+                }),
+                GPUI_OP_UNDERLINE => scene_ops.push(SceneOp::Underline {
+                    x: op.x,
+                    y: op.y,
+                    w: op.width,
+                    thickness: op.thickness,
+                    color_rgb: op.color_rgb,
+                    wavy: op.wavy != 0,
+                    clip,
+                }),
+                GPUI_OP_TEXT_RUN => {
+                    let start = op.text_offset as usize;
+                    let end = start.saturating_add(op.text_len as usize);
+                    if end > text_buf.len() || start >= end {
+                        continue;
+                    }
+                    let text = sanitize_line_text(&text_buf[start..end]);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let (font, font_size, force_width) = reg
+                        .as_deref()
+                        .and_then(|r| r.get_paint_font(op.font_handle))
+                        .unwrap_or_else(|| (gpui::font("DejaVu Sans Mono"), 14.0, None));
+                    scene_ops.push(SceneOp::TextRun {
+                        x: op.x,
+                        y: op.y,
+                        w: op.width,
+                        h: op.height,
+                        baseline_y: op.baseline_y,
+                        color_rgb: op.color_rgb,
+                        font,
+                        font_size,
+                        force_width,
+                        text,
+                        clip,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let _ = rt.cmd_tx.send_blocking(GpuiCommand::CommitScene {
+        window_id,
+        clear_all,
+        clear_bg_rgb,
+        ops: scene_ops,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::Modifiers;
@@ -698,7 +984,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_positive() {
-        assert_eq!(gpui_abi_version(), 1);
+        assert_eq!(gpui_abi_version(), 2);
     }
 
     #[test]
