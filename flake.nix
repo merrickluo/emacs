@@ -18,9 +18,23 @@
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          fontsConf = pkgs.makeFontsConf {
+          baseFontsConf = pkgs.makeFontsConf {
             fontDirectories = [ pkgs.dejavu_fonts ];
           };
+          fontsConf = pkgs.writeText "gpui-fonts.conf" ''
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+            <fontconfig>
+              <include>${baseFontsConf}</include>
+              <dir>/run/current-system/sw/share/X11/fonts</dir>
+              <dir>/run/current-system/sw/share/fonts</dir>
+              <dir>~/.local/share/fonts</dir>
+              <dir>~/.fonts</dir>
+              <dir>~/.guix-home/profile/share/fonts</dir>
+              <include ignore_missing="yes">~/.config/fontconfig/fonts.conf</include>
+              <include ignore_missing="yes">~/.config/fontconfig/conf.d</include>
+            </fontconfig>
+          '';
           rustToolchain = fenix.packages.${system}.stable.withComponents [
             "cargo"
             "clippy"

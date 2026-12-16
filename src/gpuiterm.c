@@ -230,6 +230,8 @@ gpui_modifiers_to_emacs (uint32_t mods)
 
 static void
 gpui_flush (struct frame *f);
+static void
+gpui_toggle_invisible_pointer (struct frame *f, bool invisible);
 
 static bool
 gpui_frame_is_ancestor (struct frame *ancestor, struct frame *f)
@@ -295,6 +297,9 @@ gpui_note_mouse_movement (struct frame *f, int x, int y, Time timestamp)
   struct gpui_rect *r = &dpyinfo->last_mouse_glyph;
   bool sent_help = false;
 
+  if (f->pointer_invisible)
+    gpui_toggle_invisible_pointer (f, false);
+
   dpyinfo->last_mouse_movement_time = timestamp;
   dpyinfo->last_mouse_motion_frame = f;
   dpyinfo->last_mouse_motion_x = x;
@@ -307,6 +312,7 @@ gpui_note_mouse_movement (struct frame *f, int x, int y, Time timestamp)
     }
 
   if (f != dpyinfo->last_mouse_glyph_frame
+      || y < FRAME_TOP_MARGIN_HEIGHT (f)
       || x < r->x || x >= r->x + r->width
       || y < r->y || y >= r->y + r->height)
     {
@@ -539,6 +545,8 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	case GPUI_EVENT_MOUSE_BUTTON:
 	  if (!f || ev.code == 0)
 	    break;
+	  if (f->pointer_invisible)
+	    gpui_toggle_invisible_pointer (f, false);
 	  {
 	    int btn = (int) ev.code;
 	    bool pressed = ev.focused != 0;
@@ -596,10 +604,10 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 			      && (pressed || f->last_tool_bar_item != -1));
 		if (tool_bar_p && btn < 4)
 		  {
-		    /* Ensure mouse_face highlight is positioned on the item if
-		       a click arrived without prior hover motion.  */
+		    /* Always sync mouse_face highlight on press (before grab)
+		       or on release if redisplay cleared mouse_face_window.  */
 		    if (pressed
-			&& !EQ (MOUSE_HL_INFO (f)->mouse_face_window,
+			|| !EQ (MOUSE_HL_INFO (f)->mouse_face_window,
 				f->tool_bar_window))
 		      note_mouse_highlight (f, ev.width, ev.height);
 		    handle_tool_bar_click (f, ev.width, ev.height,
@@ -619,7 +627,11 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 		  f->last_tool_bar_item = -1;
 	      }
 	    else
-	      dpyinfo->grabbed &= ~(1 << btn);
+	      {
+		dpyinfo->grabbed &= ~(1 << btn);
+		f->last_tab_bar_item = -1;
+		f->last_tool_bar_item = -1;
+	      }
 
 	    f->mouse_moved = false;
 	    dpyinfo->last_mouse_glyph_frame = NULL;
