@@ -3029,6 +3029,7 @@ compute_image_size (struct frame *f, double width, double height,
 
 typedef double matrix3x3[3][3];
 
+#ifndef HAVE_GPUI
 static void
 matrix3x3_mult (matrix3x3 a, matrix3x3 b, matrix3x3 result)
 {
@@ -3041,6 +3042,7 @@ matrix3x3_mult (matrix3x3 a, matrix3x3 b, matrix3x3 result)
 	result[i][j] = sum;
       }
 }
+#endif
 
 static void
 compute_image_rotation (struct image *img, double *rotation)
@@ -3168,6 +3170,10 @@ image_set_transform (struct frame *f, struct image *img)
 
   memcpy (&img->transform, identity, sizeof identity);
 #endif
+#ifdef HAVE_GPUI
+  img->rotation = 0;
+  img->flip = false;
+#endif
 
 #if defined HAVE_ANDROID
   matrix3x3 identity = {
@@ -3268,6 +3274,18 @@ image_set_transform (struct frame *f, struct image *img)
 
   if (rotation == 0 && !flip)
     rotate_flag = 0;
+#ifdef HAVE_GPUI
+  else if (rotation == 0 || rotation == 90
+	   || rotation == 180 || rotation == 270)
+    {
+      if (rotation == 90 || rotation == 270)
+	{
+	  img->width = height;
+	  img->height = width;
+	}
+      rotate_flag = 1;
+    }
+#else
   else
     {
 #ifndef HAVE_ANDROID
@@ -3474,6 +3492,7 @@ image_set_transform (struct frame *f, struct image *img)
       ;
 #endif
     }
+#endif /* not HAVE_GPUI */
 
   if (rotate_flag < 0)
     image_error ("No native support for rotation by %g degrees",
@@ -3545,6 +3564,10 @@ image_set_transform (struct frame *f, struct image *img)
       img->transform[0][2] = extra_tx;
       img->transform[1][2] = extra_ty;
     }
+# elif defined HAVE_GPUI
+  ((void) matrix);
+  img->rotation = (int) rotation;
+  img->flip = flip;
 # elif defined HAVE_ANDROID
   /* Create a new image of the right size, then turn it into a pixmap
      and set that as img->pixmap.  Destroy img->mask for now (this is
@@ -7883,12 +7906,20 @@ image_pixmap_draw_cross (struct frame *f, Emacs_Pixmap pixmap,
   be_draw_cross_on_pixmap (pixmap, x, y, width, height, color);
 #elif HAVE_GPUI
   ((void) f);
-  ((void) pixmap);
-  ((void) x);
-  ((void) y);
-  ((void) width);
-  ((void) height);
-  ((void) color);
+  if (width > 0 && height > 0)
+    {
+      int denom_x = max (width - 1, 1);
+      int denom_y = max (height - 1, 1);
+      int steps = max (width, height);
+      for (int i = 0; i < steps; i++)
+	{
+	  int px1 = x + (i * denom_x) / max (steps - 1, 1);
+	  int py1 = y + (i * denom_y) / max (steps - 1, 1);
+	  int py2 = y + height - 1 - (i * denom_y) / max (steps - 1, 1);
+	  PUT_PIXEL (pixmap, px1, py1, color);
+	  PUT_PIXEL (pixmap, px1, py2, color);
+	}
+    }
 #elif HAVE_ANDROID
 #ifndef ANDROID_STUBIFY
   struct android_gc *gc;
@@ -13495,7 +13526,7 @@ The list of capabilities can include one or more of the following:
     {
 #ifdef HAVE_NATIVE_TRANSFORMS
 # if defined HAVE_IMAGEMAGICK || defined (USE_CAIRO) || defined (HAVE_NS) \
-  || defined (HAVE_HAIKU) || defined HAVE_ANDROID
+  || defined (HAVE_HAIKU) || defined HAVE_ANDROID || defined HAVE_GPUI
       return list2 (Qscale, Qrotate90);
 # elif defined (HAVE_X_WINDOWS) && defined (HAVE_XRENDER)
       if (FRAME_DISPLAY_INFO (f)->xrender_supported_p)

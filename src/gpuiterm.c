@@ -1399,6 +1399,176 @@ gpui_draw_text_decoration (struct glyph_string *s, int width, int x,
 }
 
 static void
+gpui_emit_image (struct frame *f, uint64_t image_id,
+		 int x, int y, int w, int h,
+		 const NativeRectangle *clip)
+{
+  if (image_id == 0 || w <= 0 || h <= 0)
+    return;
+  struct gpui_draw_op op;
+  memset (&op, 0, sizeof op);
+  op.kind = GPUI_OP_IMAGE;
+  op.image_id = image_id;
+  op.x = x;
+  op.y = y;
+  op.width = w;
+  op.height = h;
+  gpui_set_op_clip (&op, clip);
+  gpui_push_op (f, &op);
+}
+
+static uint64_t
+gpui_ensure_image_uploaded (struct image *img)
+{
+  struct gpui_image *pix = img ? img->pixmap : NULL;
+  struct gpui_image *mask = img ? img->mask : NULL;
+
+  if (!pix || !pix->pixels || pix->width <= 0 || pix->height <= 0)
+    return 0;
+
+  if (pix->gpu_image_id != 0
+      && !pix->dirty
+      && pix->cached_mask == mask
+      && pix->cached_rotation == img->rotation
+      && pix->cached_flip == img->flip
+      && (!mask || !mask->dirty))
+    return pix->gpu_image_id;
+
+  if (pix->gpu_image_id != 0)
+    {
+      gpui_rust_image_release (pix->gpu_image_id);
+      pix->gpu_image_id = 0;
+    }
+
+  int sw = pix->width;
+  int sh = pix->height;
+  int rot = img->rotation;
+  bool swap = (rot == 90 || rot == 270);
+  int dw = swap ? sh : sw;
+  int dh = swap ? sw : sh;
+  size_t byte_len = (size_t) dw * (size_t) dh * 4;
+  uint8_t *bgra = xmalloc (byte_len);
+
+  for (int sy = 0; sy < sh; sy++)
+    for (int sx = 0; sx < sw; sx++)
+      {
+	int dx, dy;
+	switch (rot)
+	  {
+	  case 90:
+	    dx = sh - 1 - sy;
+	    dy = sx;
+	    break;
+	  case 180:
+	    dx = sw - 1 - sx;
+	    dy = sh - 1 - sy;
+	    break;
+	  case 270:
+	    dx = sy;
+	    dy = sw - 1 - sx;
+	    break;
+	  default:
+	    dx = sx;
+	    dy = sy;
+	    break;
+	  }
+	if (img->flip)
+	  dx = dw - 1 - dx;
+
+	uint32_t px = pix->pixels[(size_t) sy * (size_t) sw + (size_t) sx];
+	uint8_t alpha = 0xff;
+	if (mask && mask->pixels && sx < mask->width && sy < mask->height)
+	  alpha = mask->pixels[(size_t) sy * (size_t) mask->width + (size_t) sx]
+	    ? 0xff : 0x00;
+
+	size_t off = ((size_t) dy * (size_t) dw + (size_t) dx) * 4;
+	bgra[off + 0] = (uint8_t) (px & 0xffu);
+	bgra[off + 1] = (uint8_t) ((px >> 8) & 0xffu);
+	bgra[off + 2] = (uint8_t) ((px >> 16) & 0xffu);
+	bgra[off + 3] = alpha;
+      }
+
+  uint64_t uploaded = gpui_rust_image_upload ((uint32_t) dw, (uint32_t) dh,
+					      bgra, byte_len);
+  xfree (bgra);
+
+  pix->gpu_image_id = uploaded;
+  pix->cached_mask = mask;
+  pix->cached_rotation = img->rotation;
+  pix->cached_flip = img->flip;
+  pix->dirty = false;
+  if (mask)
+    mask->dirty = false;
+
+  return uploaded;
+}
+
+static void
+gpui_draw_image_glyph_string (struct glyph_string *s,
+			      const NativeRectangle *clip)
+{
+  gpui_draw_background_fill (s, clip);
+
+  if (!s->img || !s->img->pixmap)
+    return;
+
+  struct face *face = s->face;
+  int x = s->x;
+  int y = s->ybase - image_ascent (s->img, face, &s->slice);
+
+  if (s->slice.x == 0)
+    x += s->img->hmargin;
+  if (s->slice.y == 0)
+    y += s->img->vmargin;
+  if (face->box != FACE_NO_BOX
+      && s->first_glyph->left_box_line_p
+      && s->slice.x == 0)
+    x += max (face->box_vertical_line_width, 0);
+
+  Emacs_Rectangle cr, ir, r;
+  CONVERT_TO_EMACS_RECT (cr, *clip);
+  STORE_NATIVE_RECT (ir, x, y, s->slice.width, s->slice.height);
+
+  if (gui_intersect_rectangles (&cr, &ir, &r)
+      && r.width > 0 && r.height > 0)
+    {
+      uint64_t image_id = gpui_ensure_image_uploaded (s->img);
+      if (image_id != 0)
+	{
+	  NativeRectangle img_clip;
+	  CONVERT_FROM_EMACS_RECT (r, img_clip);
+	  gpui_emit_image (s->f, image_id,
+			   x - s->slice.x, y - s->slice.y,
+			   s->img->width, s->img->height,
+			   &img_clip);
+	}
+    }
+
+  if (!s->img->mask && s->hl == DRAW_CURSOR)
+    {
+      int relief = eabs (s->img->relief);
+      gpui_emit_stroke_rect (s->f, x - relief, y - relief,
+			     s->slice.width + relief * 2,
+			     s->slice.height + relief * 2,
+			     1, FRAME_CURSOR_COLOR (s->f).pixel, clip);
+    }
+
+  if (s->img->relief
+      || s->hl == DRAW_IMAGE_RAISED
+      || s->hl == DRAW_IMAGE_SUNKEN)
+    {
+      int relief = s->img->relief ? eabs (s->img->relief) : 2;
+      unsigned long color = (face->background_defaulted_p
+			     ? FRAME_BACKGROUND_PIXEL (s->f)
+			     : face->background);
+      gpui_emit_stroke_rect (s->f, x - relief, y - relief,
+			     s->slice.width + relief * 2,
+			     s->slice.height + relief * 2,
+			     1, color ^ 0x404040u, clip);
+    }
+}
+
+static void
 gpui_draw_glyph_string (struct glyph_string *s)
 {
   if (!s || !s->f || !FRAME_GPUI_WINDOW (s->f))
@@ -1438,7 +1608,7 @@ gpui_draw_glyph_string (struct glyph_string *s)
       break;
 
     case IMAGE_GLYPH:
-      gpui_draw_background_fill (s, &clip);
+      gpui_draw_image_glyph_string (s, &clip);
       break;
 
     default:
@@ -1641,9 +1811,61 @@ static void
 gpui_draw_fringe_bitmap (struct window *w, struct glyph_row *row,
 			 struct draw_fringe_bitmap_params *p)
 {
-  ((void) w);
-  ((void) row);
-  ((void) p);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  if (!FRAME_GPUI_WINDOW (f) || !p)
+    return;
+
+  NativeRectangle clip;
+  int wx, wy, ww;
+  window_box (w, ANY_AREA, &wx, &wy, &ww, 0);
+  int ry = WINDOW_TO_FRAME_PIXEL_Y (w, max (0, row->y));
+  clip.x = wx;
+  clip.y = max (wy, ry);
+  clip.width = ww;
+  clip.height = row->visible_height;
+
+  if (clip.width <= 0 || clip.height <= 0)
+    return;
+
+  if (p->bx >= 0 && !p->overlay_p)
+    gpui_emit_fill_rect (f, p->bx, p->by, p->nx, p->ny,
+			 p->face->background, &clip);
+
+  if (p->which && p->bits && p->wd > 0 && p->h > 0)
+    {
+      unsigned long fg = (p->cursor_p
+			  ? (p->overlay_p
+			     ? p->face->background
+			     : FRAME_CURSOR_COLOR (f).pixel)
+			  : p->face->foreground);
+
+      if (!p->overlay_p)
+	gpui_emit_fill_rect (f, p->x, p->y, p->wd, p->h,
+			     p->face->background, &clip);
+
+      size_t n_rows = (size_t) p->h;
+      uint8_t *row_bytes = alloca (n_rows * 2);
+      const unsigned short *src = p->bits + p->dh;
+      for (size_t i = 0; i < n_rows; i++)
+	{
+	  uint16_t v = src[i];
+	  row_bytes[i * 2 + 0] = (uint8_t) (v & 0xffu);
+	  row_bytes[i * 2 + 1] = (uint8_t) ((v >> 8) & 0xffu);
+	}
+
+      struct gpui_draw_op op;
+      memset (&op, 0, sizeof op);
+      op.kind = GPUI_OP_FRINGE;
+      op.color_rgb = gpui_pixel_to_rgb (fg);
+      op.x = p->x;
+      op.y = p->y;
+      op.width = p->wd;
+      op.height = p->h;
+      op.text_offset = gpui_push_text (f, row_bytes, n_rows * 2);
+      op.text_len = (uint32_t) (n_rows * 2);
+      gpui_set_op_clip (&op, &clip);
+      gpui_push_op (f, &op);
+    }
 }
 
 static void
@@ -2260,11 +2482,12 @@ gpui_image_new (int width, int height, bool mono_p)
   if (width <= 0 || height <= 0)
     return NULL;
 
-  struct gpui_image *img = xmalloc (sizeof *img);
+  struct gpui_image *img = xzalloc (sizeof *img);
   img->width = width;
   img->height = height;
   img->mono_p = mono_p;
   img->pixels = xcalloc ((size_t) width * (size_t) height, sizeof *img->pixels);
+  img->dirty = true;
   return img;
 }
 
@@ -2274,6 +2497,8 @@ gpui_image_free (void *ptr)
   struct gpui_image *img = ptr;
   if (!img)
     return;
+  if (img->gpu_image_id != 0)
+    gpui_rust_image_release (img->gpu_image_id);
   xfree (img->pixels);
   xfree (img);
 }
@@ -2295,6 +2520,7 @@ gpui_put_pixel (void *ptr, int x, int y, unsigned long pixel)
     return;
   img->pixels[(size_t) y * (size_t) img->width + (size_t) x]
     = (uint32_t) pixel;
+  img->dirty = true;
 }
 
 ptrdiff_t

@@ -37,6 +37,11 @@ struct gpui_image
   int height;
   bool mono_p;
   uint32_t *pixels;
+  uint64_t gpu_image_id;
+  struct gpui_image *cached_mask;
+  int cached_rotation;
+  bool cached_flip;
+  bool dirty;
 };
 
 struct gpui_bitmap_record

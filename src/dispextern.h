@@ -3210,7 +3210,7 @@ struct redisplay_interface
 
 # if (defined USE_CAIRO || defined HAVE_XRENDER				\
       || defined HAVE_NS || defined HAVE_NTGUI || defined HAVE_HAIKU	\
-      || defined HAVE_ANDROID)
+      || defined HAVE_ANDROID || defined HAVE_GPUI)
 #  define HAVE_NATIVE_TRANSFORMS
 # endif
 
@@ -3261,6 +3261,10 @@ struct image
   /* Whether or not bilinear filtering should be used to "smooth" the
      image.  */
   bool use_bilinear_filtering;
+#endif
+#ifdef HAVE_GPUI
+  int rotation;
+  bool flip;
 #endif
 
   /* Colors allocated for this image, if any.  Allocated via xmalloc.  */
