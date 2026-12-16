@@ -2662,8 +2662,12 @@ if test "${with_pgtk}" = "yes"; then
 fi
 
 if test "${with_gpui}" = "yes"; then
+  if test "${with_ns}" = "yes"; then
+    AC_MSG_ERROR([--with-gpui and --with-ns cannot be used together])
+  fi
   window_system=gpui
   with_x=no
+  with_ns=no
 fi
 
 if test "${ANDROID}" != "yes"; then
@@ -3187,12 +3191,19 @@ dnl use the toolkit if we have gtk, or X11R5 or newer.
     if test -z "$CARGO" || test -z "$RUSTC"; then
       AC_MSG_ERROR([--with-gpui requires cargo and rustc in PATH])
     fi
-    EMACS_CHECK_MODULES([GPUI_PKG], [xcb freetype2 xkbcommon xkbcommon-x11 fontconfig])
-    if test "$HAVE_GPUI_PKG" != "yes"; then
-      AC_MSG_ERROR([--with-gpui requires xcb, freetype2, xkbcommon, xkbcommon-x11, and fontconfig])
-    fi
+    case "${opsys}" in
+      darwin )
+        GPUI_LIBS="-lpthread -lm"
+      ;;
+      * )
+        EMACS_CHECK_MODULES([GPUI_PKG], [xcb freetype2 xkbcommon xkbcommon-x11 fontconfig])
+        if test "$HAVE_GPUI_PKG" != "yes"; then
+          AC_MSG_ERROR([--with-gpui requires xcb, freetype2, xkbcommon, xkbcommon-x11, and fontconfig])
+        fi
+        GPUI_LIBS="$GPUI_PKG_LIBS -lutil -lrt -lpthread -lm -ldl"
+      ;;
+    esac
     GPUI_OBJ="gpuiterm.o gpuifns.o gpuifont.o gpuiselect.o"
-    GPUI_LIBS="$GPUI_PKG_LIBS -lutil -lrt -lpthread -lm -ldl"
   ;;
 esac
 

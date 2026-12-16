@@ -2,6 +2,7 @@
   lib,
   stdenv,
   src,
+  apple-sdk,
   autoreconfHook,
   pkg-config,
   texinfo,
@@ -9,6 +10,7 @@
   makeFontsConf,
   writeText,
   dejavu_fonts,
+  darwin,
   patchelf,
   addDriverRunpath,
   rustc,
@@ -73,6 +75,9 @@
 }:
 
 let
+  isLinux = stdenv.hostPlatform.isLinux;
+  isDarwin = stdenv.hostPlatform.isDarwin;
+
   libGccJitLibraryPaths = [
     "${lib.getLib libgccjit}/lib/gcc"
     "${lib.getLib stdenv.cc.libc}/lib"
@@ -91,6 +96,9 @@ let
         "${lib.getBin stdenv.cc.cc}/bin"
         "${lib.getBin stdenv.cc.bintools}/bin"
         "${lib.getBin stdenv.cc.bintools.bintools}/bin"
+      ]
+      ++ lib.optionals isDarwin [
+        "${apple-sdk.sdkroot}/usr/lib"
       ]
     )
   );
@@ -190,11 +198,16 @@ stdenv.mkDerivation (finalAttrs: {
     pkg-config
     texinfo
     makeWrapper
-    patchelf
-    addDriverRunpath
     rustcPkg
     cargoPkg
     rustPlatformPkg.cargoSetupHook
+  ]
+  ++ lib.optionals isLinux [
+    patchelf
+    addDriverRunpath
+  ]
+  ++ lib.optionals isDarwin [
+    darwin.sigtool
   ];
 
   buildInputs = [
@@ -204,14 +217,16 @@ stdenv.mkDerivation (finalAttrs: {
     ncurses
     zlib
     gmp
-    freetype
-    fontconfig
     libpng
     libjpeg
     giflib
     libtiff
     librsvg
     expat
+  ]
+  ++ lib.optionals isLinux [
+    freetype
+    fontconfig
     vulkan-loader
     vulkan-headers
     libxkbcommon
@@ -241,6 +256,10 @@ stdenv.mkDerivation (finalAttrs: {
 
   preConfigure = ''
     export CARGO_HOME="$TMPDIR/cargo"
+    if [ -e "$NIX_BUILD_TOP/.cargo/config.toml" ]; then
+      mkdir -p "$CARGO_HOME"
+      cp "$NIX_BUILD_TOP/.cargo/config.toml" "$CARGO_HOME/config.toml"
+    fi
   '';
 
   configureFlags = [
@@ -261,6 +280,9 @@ stdenv.mkDerivation (finalAttrs: {
     (lib.withFeature withDbus "dbus")
     (lib.withFeature withSelinux "selinux")
     (lib.withFeature withGpm "gpm")
+  ]
+  ++ lib.optionals isDarwin [
+    "--without-ns"
   ];
 
   __structuredAttrs = true;
@@ -310,13 +332,25 @@ stdenv.mkDerivation (finalAttrs: {
       -f batch-native-compile $out/share/emacs/site-lisp/site-start.el
   '';
 
-  preFixup = ''
-    emacs_bin="$(realpath "$out/bin/emacs")"
-    cleaned="$(patchelf --print-rpath "$emacs_bin" | tr ':' '\n' | { grep -Ev '^(/build|\$ORIGIN/\.\./rust/|$)' || true; } | paste -sd: -)"
-    patchelf --set-rpath "$out/lib''${cleaned:+:$cleaned}" "$emacs_bin"
-  '';
+  preFixup =
+    lib.optionalString isLinux ''
+      emacs_bin="$(realpath "$out/bin/emacs")"
+      cleaned="$(patchelf --print-rpath "$emacs_bin" | tr ':' '\n' | { grep -Ev '^(/build|\$ORIGIN/\.\./rust/|$)' || true; } | paste -sd: -)"
+      patchelf --set-rpath "$out/lib''${cleaned:+:$cleaned}" "$emacs_bin"
+    ''
+    + lib.optionalString isDarwin ''
+      emacs_bin="$(realpath "$out/bin/emacs")"
+      while IFS= read -r rp; do
+        case "$rp" in
+          /build/*|"$NIX_BUILD_TOP"/*|@loader_path/../rust/*)
+            install_name_tool -delete_rpath "$rp" "$emacs_bin"
+            ;;
+        esac
+      done < <(otool -l "$emacs_bin" | awk '/cmd LC_RPATH/{f=1; next} f && $1=="path"{print $2; f=0}')
+      codesign -s - -f "$emacs_bin"
+    '';
 
-  postFixup = ''
+  postFixup = lib.optionalString isLinux ''
     emacs_bin="$(realpath "$out/bin/emacs")"
     patchelf --add-rpath "${runtimeLibs}" "$emacs_bin"
     patchelf --add-rpath "${runtimeLibs}" "$out/lib/libemacs_gpui.so"
@@ -338,6 +372,6 @@ stdenv.mkDerivation (finalAttrs: {
     homepage = "https://github.com/merrickluo/emacs";
     license = lib.licenses.gpl3Plus;
     mainProgram = "emacs";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 })

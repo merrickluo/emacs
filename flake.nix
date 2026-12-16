@@ -11,7 +11,7 @@
 
   outputs = { self, nixpkgs, fenix }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
@@ -39,6 +39,8 @@
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
+          isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           baseFontsConf = pkgs.makeFontsConf {
             fontDirectories = [ pkgs.dejavu_fonts ];
           };
@@ -84,70 +86,76 @@
         in
         {
           default = pkgs.mkShell {
-            hardeningDisable = [ "fortify" ];
+            hardeningDisable = pkgs.lib.optionals isLinux [ "fortify" ];
 
-            nativeBuildInputs = with pkgs; [
-              # Emacs build tools
-              autoconf
-              automake
-              pkg-config
-              texinfo
-              gnumake
-              git
-              gdb
-              cmake
+            nativeBuildInputs =
+              with pkgs;
+              [
+                # Emacs build tools
+                autoconf
+                automake
+                pkg-config
+                texinfo
+                gnumake
+                git
+                cmake
 
-              # Rust & FFI tooling
-              rustToolchain
-              fenix.packages.${system}.rust-analyzer
-              rust-cbindgen
-              llvmPackages.libclang
-              llvmPackages.clang-unwrapped
-            ];
+                # Rust & FFI tooling
+                rustToolchain
+                fenix.packages.${system}.rust-analyzer
+                rust-cbindgen
+                llvmPackages.libclang
+                llvmPackages.clang-unwrapped
+              ]
+              ++ pkgs.lib.optionals isLinux [ gdb ]
+              ++ pkgs.lib.optionals isDarwin [ darwin.sigtool ];
 
-            buildInputs = with pkgs; [
-              # Core Emacs libraries
-              ncurses
-              gnutls
-              zlib
-              libxml2
-              sqlite
-              tree-sitter
-              gmp
-              freetype
-              fontconfig
-              harfbuzz
-              libpng
-              libjpeg
-              giflib
-              libtiff
-              librsvg
-              libwebp
-              expat
-
-              # GPUI Linux build & runtime dependencies
-              vulkan-loader
-              vulkan-headers
-              libxkbcommon
-              wayland
-              wayland-protocols
-              libxcb
-              libxcb-wm
-              libx11
-              libxcursor
-              libxi
-              libxrandr
-              mesa
-              libglvnd
-              alsa-lib
-              openssl
-              zstd
-            ];
+            buildInputs =
+              with pkgs;
+              [
+                # Core Emacs libraries
+                ncurses
+                gnutls
+                zlib
+                libxml2
+                sqlite
+                tree-sitter
+                gmp
+                harfbuzz
+                libpng
+                libjpeg
+                giflib
+                libtiff
+                librsvg
+                libwebp
+                expat
+              ]
+              ++ pkgs.lib.optionals isLinux [
+                # GPUI Linux build & runtime dependencies
+                freetype
+                fontconfig
+                vulkan-loader
+                vulkan-headers
+                libxkbcommon
+                wayland
+                wayland-protocols
+                libxcb
+                libxcb-wm
+                libx11
+                libxcursor
+                libxi
+                libxrandr
+                mesa
+                libglvnd
+                alsa-lib
+                openssl
+                zstd
+              ];
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
-            shellHook = ''
+            shellHook = pkgs.lib.optionalString isLinux ''
               if [ -z "''${FONTCONFIG_FILE:-}" ] && [ ! -e /etc/fonts/fonts.conf ]; then
                 export FONTCONFIG_FILE="${fontsConf}"
               fi

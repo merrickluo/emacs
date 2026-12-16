@@ -666,8 +666,155 @@ fn read_gpui_selection(cx: &mut AsyncApp, primary: bool) -> Option<String> {
     })
 }
 
+struct WakeupFd {
+    read_fd: RawFd,
+    write_fd: RawFd,
+    is_eventfd: bool,
+}
+
+impl WakeupFd {
+    fn new() -> Result<Self, i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(-1);
+            }
+            Ok(Self {
+                read_fd: fd,
+                write_fd: fd,
+                is_eventfd: true,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::new_pipe()
+        }
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn new_pipe() -> Result<Self, i32> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(-1);
+        }
+        for &fd in &fds {
+            let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if fd_flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0
+            {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(-1);
+            }
+            let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if fl_flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0
+            {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(-1);
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+            is_eventfd: false,
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+
+    fn notify(&self) {
+        if self.is_eventfd {
+            let val: u64 = 1;
+            loop {
+                let n = unsafe {
+                    libc::write(
+                        self.write_fd,
+                        (&val as *const u64).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        } else {
+            let byte: [u8; 1] = [1];
+            loop {
+                let n = unsafe {
+                    libc::write(
+                        self.write_fd,
+                        byte.as_ptr().cast::<libc::c_void>(),
+                        byte.len(),
+                    )
+                };
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    fn drain(&self) {
+        if self.is_eventfd {
+            let mut val: u64 = 0;
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        self.read_fd,
+                        (&mut val as *mut u64).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    )
+                };
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if n <= 0 {
+                    break;
+                }
+            }
+        } else {
+            let mut buf = [0u8; 64];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        self.read_fd,
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if n <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn close(self) {
+        unsafe {
+            libc::close(self.read_fd);
+            if self.write_fd != self.read_fd {
+                libc::close(self.write_fd);
+            }
+        }
+    }
+}
+
 struct RuntimeState {
-    event_fd: RawFd,
+    wakeup: WakeupFd,
     events: Mutex<VecDeque<GpuiEvent>>,
     cmd_tx: async_channel::Sender<GpuiCommand>,
     cmd_rx: Mutex<Option<async_channel::Receiver<GpuiCommand>>>,
@@ -698,14 +845,11 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         return Ok(rt);
     }
 
-    let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if event_fd < 0 {
-        return Err(-1);
-    }
+    let wakeup = WakeupFd::new()?;
 
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
     let state = RuntimeState {
-        event_fd,
+        wakeup,
         events: Mutex::new(VecDeque::new()),
         cmd_tx,
         cmd_rx: Mutex::new(Some(cmd_rx)),
@@ -729,10 +873,8 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         fonts: Mutex::new(FontRegistry::new()),
     };
 
-    if RUNTIME.set(state).is_err() {
-        unsafe {
-            libc::close(event_fd);
-        }
+    if let Err(state) = RUNTIME.set(state) {
+        state.wakeup.close();
     }
 
     Ok(RUNTIME.get().expect("RUNTIME initialized"))
@@ -756,30 +898,7 @@ fn push_event(mut ev: GpuiEvent) {
     if let Ok(mut queue) = rt.events.lock() {
         queue.push_back(ev);
     }
-    let val: u64 = 1;
-    let _ = unsafe {
-        libc::write(
-            rt.event_fd,
-            (&val as *const u64).cast::<libc::c_void>(),
-            std::mem::size_of::<u64>(),
-        )
-    };
-}
-
-fn drain_event_fd(fd: RawFd) {
-    let mut val: u64 = 0;
-    loop {
-        let n = unsafe {
-            libc::read(
-                fd,
-                (&mut val as *mut u64).cast::<libc::c_void>(),
-                std::mem::size_of::<u64>(),
-            )
-        };
-        if n <= 0 {
-            break;
-        }
-    }
+    rt.wakeup.notify();
 }
 
 fn px_coord(p: Point<Pixels>) -> (i32, i32) {
@@ -3037,12 +3156,12 @@ pub extern "C" fn gpui_abi_version() -> u32 {
     3
 }
 
-/// Initialize the GPUI IPC channel and eventfd. Returns the non-blocking
-/// eventfd descriptor on success, or -1 on error.
+/// Initialize the GPUI IPC channel and wakeup fd. Returns the non-blocking
+/// read descriptor on success, or -1 on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_init_ipc() -> c_int {
     match init_runtime() {
-        Ok(rt) => rt.event_fd,
+        Ok(rt) => rt.wakeup.read_fd(),
         Err(_) => -1,
     }
 }
@@ -3517,7 +3636,7 @@ pub extern "C" fn gpui_rust_get_monitors(
 }
 
 /// Pop the next pending event into `out_event`. Returns `false` and drains the
-/// wakeup eventfd when the queue is empty.
+/// wakeup fd when the queue is empty.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_poll_event(out_event: *mut GpuiEvent) -> bool {
     let Some(rt) = runtime() else {
@@ -3532,7 +3651,7 @@ pub extern "C" fn gpui_rust_poll_event(out_event: *mut GpuiEvent) -> bool {
             true
         }
         None => {
-            drain_event_fd(rt.event_fd);
+            rt.wakeup.drain();
             false
         }
     }
@@ -4533,5 +4652,29 @@ mod tests {
             slot.resolve_read(Some("external-after-disown".to_string())),
             Some("external-after-disown".to_string())
         );
+    }
+
+    #[test]
+    fn wakeup_pipe_notify_and_drain_roundtrip() {
+        let wakeup = WakeupFd::new_pipe().expect("pipe wakeup creation should succeed");
+        let mut pfd = libc::pollfd {
+            fd: wakeup.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        wakeup.notify();
+        wakeup.notify();
+        pfd.revents = 0;
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+        wakeup.drain();
+        pfd.revents = 0;
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        wakeup.close();
     }
 }

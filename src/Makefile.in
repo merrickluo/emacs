@@ -701,6 +701,7 @@ endif
 ifeq ($(HAVE_GPUI),yes)
 GPUI_CARGO_MANIFEST = $(top_srcdir)/rust/emacs-gpui/Cargo.toml
 GPUI_CARGO_PROFILE ?= release
+GPUI_LIB_EXT = @DYNAMIC_LIB_SUFFIX@
 ifeq ($(GPUI_CARGO_PROFILE),debug)
 GPUI_CARGO_FLAGS =
 else
@@ -711,10 +712,16 @@ GPUI_RUST_SRCS = $(wildcard $(top_srcdir)/rust/emacs-gpui/Cargo.toml \
   $(top_srcdir)/rust/emacs-gpui/src/*.rs \
   $(top_srcdir)/rust/emacs-gpui/src/*/*.rs)
 GPUI_RUST_DIR = $(abs_top_srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)
-GPUI_RUST_LIB = $(top_srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)/libemacs_gpui.so
+GPUI_RUST_LIB = $(top_srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)/libemacs_gpui$(GPUI_LIB_EXT)
+ifeq ($(GPUI_LIB_EXT),.dylib)
+GPUI_RUST_LINK = -L$(GPUI_RUST_DIR) -Wl,-rpath,@loader_path/../lib -Wl,-rpath,$(GPUI_RUST_DIR) -Wl,-rpath,@loader_path/../rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE) -lemacs_gpui
+GPUI_CARGO_CMD = $(CARGO) rustc --manifest-path $(GPUI_CARGO_MANIFEST) --lib $(GPUI_CARGO_FLAGS) -- -C link-arg=-Wl,-install_name,@rpath/libemacs_gpui.dylib
+else
 GPUI_RUST_LINK = -L$(GPUI_RUST_DIR) -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,$(GPUI_RUST_DIR) -Wl,-rpath,'$$ORIGIN/../rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)' -lemacs_gpui
+GPUI_CARGO_CMD = $(CARGO) build --manifest-path $(GPUI_CARGO_MANIFEST) --lib $(GPUI_CARGO_FLAGS)
+endif
 $(GPUI_RUST_LIB): $(GPUI_RUST_SRCS)
-	$(CARGO) build --manifest-path $(GPUI_CARGO_MANIFEST) --lib $(GPUI_CARGO_FLAGS)
+	$(GPUI_CARGO_CMD)
 	@touch -c $@
 else
 GPUI_RUST_LIB =

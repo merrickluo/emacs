@@ -76,11 +76,13 @@ gpui_arg_matches (const char *arg, const char *flag)
 static bool
 gpui_should_start_gui (int argc, char **argv)
 {
+#if !defined DARWIN_OS && !defined __APPLE__
   const char *wayland = getenv ("WAYLAND_DISPLAY");
   const char *x11 = getenv ("DISPLAY");
 
   if ((!wayland || !*wayland) && (!x11 || !*x11))
     return false;
+#endif
 
   for (int i = 1; i < argc && argv[i]; i++)
     {

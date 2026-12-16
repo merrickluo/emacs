@@ -772,6 +772,7 @@ pub fn resolve_family_name(all_names: &[String], requested: &str) -> String {
             "Cantarell",
             "Inter",
             "Adwaita Sans",
+            "Helvetica Neue",
             "Helvetica",
             "Arial",
         ];
@@ -795,6 +796,7 @@ pub fn resolve_family_name(all_names: &[String], requested: &str) -> String {
             "Liberation Serif",
             "Georgia",
             "Times New Roman",
+            "Times",
         ];
         for cand in SERIF_CANDIDATES {
             if let Some(found) = all_names.iter().find(|n| n.eq_ignore_ascii_case(cand)) {
@@ -821,6 +823,9 @@ pub fn resolve_family_name(all_names: &[String], requested: &str) -> String {
         "Source Code Pro",
         "Cascadia Mono",
         "Inconsolata",
+        "Menlo",
+        "SF Mono",
+        "Monaco",
         "Courier New",
     ];
     for cand in MONO_CANDIDATES {
@@ -860,6 +865,18 @@ mod tests {
             "DejaVu Sans Mono"
         );
         assert_eq!(resolve_family_name(&available, "unknown-font"), "DejaVu Sans Mono");
+    }
+
+    #[test]
+    fn resolves_macos_default_font_candidates() {
+        let available = vec![
+            "Helvetica Neue".to_string(),
+            "Menlo".to_string(),
+            "Times".to_string(),
+        ];
+        assert_eq!(resolve_family_name(&available, "monospace"), "Menlo");
+        assert_eq!(resolve_family_name(&available, "sans-serif"), "Helvetica Neue");
+        assert_eq!(resolve_family_name(&available, "serif"), "Times");
     }
 
     #[test]
