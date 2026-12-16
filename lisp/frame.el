@@ -2131,6 +2131,7 @@ live frame and defaults to the selected one."
 (declare-function pgtk-frame-geometry "pgtkfns.c" (&optional frame))
 (declare-function haiku-frame-geometry "haikufns.c" (&optional frame))
 (declare-function android-frame-geometry "androidfns.c" (&optional frame))
+(declare-function gpui-frame-geometry "gpuifns.c" (&optional frame))
 (declare-function tty-frame-geometry "term.c" (&optional frame))
 
 (defun frame-geometry (&optional frame)
@@ -2187,6 +2188,8 @@ and width values are in pixels.
       (haiku-frame-geometry frame))
      ((eq frame-type 'android)
       (android-frame-geometry frame))
+     ((eq frame-type 'gpui)
+      (gpui-frame-geometry frame))
      (t
       (tty-frame-geometry frame)))))
 
@@ -2297,6 +2300,7 @@ of frames like calls to map a frame or change its visibility."
 (declare-function pgtk-frame-edges "pgtkfns.c" (&optional frame type))
 (declare-function haiku-frame-edges "haikufns.c" (&optional frame type))
 (declare-function android-frame-edges "androidfns.c" (&optional frame type))
+(declare-function gpui-frame-edges "gpuifns.c" (&optional frame type))
 (declare-function tty-frame-edges "term.c" (&optional frame type))
 
 (defun frame-edges (&optional frame type)
@@ -2327,6 +2331,8 @@ FRAME."
       (haiku-frame-edges frame type))
      ((eq frame-type 'android)
       (android-frame-edges frame type))
+     ((eq frame-type 'gpui)
+      (gpui-frame-edges frame type))
      (t
       (tty-frame-edges frame type)))))
 
@@ -2336,6 +2342,7 @@ FRAME."
 (declare-function pgtk-mouse-absolute-pixel-position "pgtkfns.c")
 (declare-function haiku-mouse-absolute-pixel-position "haikufns.c")
 (declare-function android-mouse-absolute-pixel-position "androidfns.c")
+(declare-function gpui-mouse-absolute-pixel-position "gpuifns.c")
 
 (defun mouse-absolute-pixel-position ()
   "Return absolute position of mouse cursor in pixels.
@@ -2356,6 +2363,8 @@ position (0, 0) of the selected frame's terminal."
       (haiku-mouse-absolute-pixel-position))
      ((eq frame-type 'android)
       (android-mouse-absolute-pixel-position))
+     ((eq frame-type 'gpui)
+      (gpui-mouse-absolute-pixel-position))
      (t
       (cons 0 0)))))
 
@@ -2366,6 +2375,7 @@ position (0, 0) of the selected frame's terminal."
 (declare-function haiku-set-mouse-absolute-pixel-position "haikufns.c" (x y))
 (declare-function android-set-mouse-absolute-pixel-position
                   "androidfns.c" (x y))
+(declare-function gpui-set-mouse-absolute-pixel-position "gpuifns.c" (x y))
 
 (defun set-mouse-absolute-pixel-position (x y)
   "Move mouse pointer to absolute pixel position (X, Y).
@@ -2384,7 +2394,9 @@ position (0, 0) of the selected frame's terminal."
      ((eq frame-type 'haiku)
       (haiku-set-mouse-absolute-pixel-position x y))
      ((eq frame-type 'android)
-      (android-set-mouse-absolute-pixel-position x y)))))
+      (android-set-mouse-absolute-pixel-position x y))
+     ((eq frame-type 'gpui)
+      (gpui-set-mouse-absolute-pixel-position x y)))))
 
 (defun frame-monitor-attributes (&optional frame)
   "Return the attributes of the physical monitor dominating FRAME.
@@ -2510,6 +2522,8 @@ Return nil if DISPLAY contains no Emacs frame."
       (haiku-frame-list-z-order display))
      ((eq frame-type 'android)
       (android-frame-list-z-order display))
+     ((eq frame-type 'gpui)
+      nil)
      (t
       (tty-frame-list-z-order display)))))
 
@@ -2520,6 +2534,7 @@ Return nil if DISPLAY contains no Emacs frame."
 (declare-function haiku-frame-restack "haikufns.c" (frame1 frame2 &optional above))
 (declare-function android-frame-restack "androidfns.c" (frame1 frame2
                                                                &optional above))
+(declare-function gpui-frame-restack "gpuifns.c" (frame1 frame2 &optional above))
 (declare-function tty-frame-restack "term.c" (frame1 frame2 &optional above))
 
 (defun frame-restack (frame1 frame2 &optional above)
@@ -2557,6 +2572,8 @@ Some window managers may refuse to restack windows."
           (pgtk-frame-restack frame1 frame2 above))
          ((eq frame-type 'android)
           (android-frame-restack frame1 frame2 above))
+         ((eq frame-type 'gpui)
+          (gpui-frame-restack frame1 frame2 above))
          (t
           (tty-frame-restack frame1 frame2 above))))
     (error "Cannot restack frames")))
@@ -2751,7 +2768,7 @@ frame's display)."
       ;; a Windows DOS Box.
       (with-no-warnings
        (not (null dos-windows-version))))
-     ((memq frame-type '(x w32 ns pgtk))
+     ((memq frame-type '(x w32 ns pgtk gpui))
       t)
      ((and tty-select-active-regions
            (terminal-parameter nil 'xterm--set-selection))

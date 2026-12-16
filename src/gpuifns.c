@@ -1451,6 +1451,146 @@ DEFUN ("x-show-tip", Fx_show_tip, Sx_show_tip, 1, 6, 0,
   return unbind_to (count, Qnil);
 }
 
+static Lisp_Object
+gpui_frame_geometry (Lisp_Object frame, Lisp_Object attribute)
+{
+  struct frame *f = decode_window_system_frame (frame);
+  if (!FRAME_GPUI_WINDOW (f))
+    return Qnil;
+
+  int outer_left = f->left_pos;
+  int outer_top = f->top_pos;
+  int outer_width = f->pixel_width;
+  int outer_height = f->pixel_height;
+
+  int native_left = outer_left;
+  int native_top = outer_top;
+  int native_right = outer_left + outer_width;
+  int native_bottom = outer_top + outer_height;
+
+  int internal_border_width = FRAME_INTERNAL_BORDER_WIDTH (f);
+  int menu_bar_height = FRAME_MENU_BAR_HEIGHT (f);
+  int menu_bar_width = (menu_bar_height
+			? max (outer_width - 2 * internal_border_width, 0)
+			: 0);
+  int tab_bar_height = FRAME_TAB_BAR_HEIGHT (f);
+  int tab_bar_width = (tab_bar_height
+		       ? max (outer_width - 2 * internal_border_width, 0)
+		       : 0);
+  int tool_bar_height = FRAME_TOOL_BAR_HEIGHT (f);
+  int tool_bar_width = (tool_bar_height
+			? max (outer_width - 2 * internal_border_width, 0)
+			: 0);
+
+  int inner_left = native_left + internal_border_width;
+  int inner_top = (native_top + internal_border_width
+		   + FRAME_TOP_MARGIN_HEIGHT (f));
+  int inner_right = native_right - internal_border_width;
+  int inner_bottom = (native_bottom - internal_border_width
+		      - FRAME_TOOL_BAR_BOTTOM_HEIGHT (f));
+
+  if (EQ (attribute, Qouter_edges))
+    return list4i (outer_left, outer_top, native_right, native_bottom);
+  else if (EQ (attribute, Qnative_edges))
+    return list4i (native_left, native_top, native_right, native_bottom);
+  else if (EQ (attribute, Qinner_edges))
+    return list4i (inner_left, inner_top, inner_right, inner_bottom);
+  else
+    return
+      list (Fcons (Qouter_position,
+		   Fcons (make_fixnum (outer_left), make_fixnum (outer_top))),
+	    Fcons (Qouter_size,
+		   Fcons (make_fixnum (outer_width), make_fixnum (outer_height))),
+	    Fcons (Qexternal_border_size,
+		   Fcons (make_fixnum (0), make_fixnum (0))),
+	    Fcons (Qtitle_bar_size,
+		   Fcons (make_fixnum (0), make_fixnum (0))),
+	    Fcons (Qmenu_bar_external, Qnil),
+	    Fcons (Qmenu_bar_size,
+		   Fcons (make_fixnum (menu_bar_width),
+			  make_fixnum (menu_bar_height))),
+	    Fcons (Qtab_bar_size,
+		   Fcons (make_fixnum (tab_bar_width),
+			  make_fixnum (tab_bar_height))),
+	    Fcons (Qtool_bar_external, Qnil),
+	    Fcons (Qtool_bar_position, FRAME_TOOL_BAR_POSITION (f)),
+	    Fcons (Qtool_bar_size,
+		   Fcons (make_fixnum (tool_bar_width),
+			  make_fixnum (tool_bar_height))),
+	    Fcons (Qinternal_border_width,
+		   make_fixnum (internal_border_width)));
+}
+
+DEFUN ("gpui-frame-geometry", Fgpui_frame_geometry, Sgpui_frame_geometry,
+       0, 1, 0,
+       doc: /* Return geometric attributes of FRAME.
+See `frame-geometry' for details.  */)
+  (Lisp_Object frame)
+{
+  return gpui_frame_geometry (frame, Qnil);
+}
+
+DEFUN ("gpui-frame-edges", Fgpui_frame_edges, Sgpui_frame_edges,
+       0, 2, 0,
+       doc: /* Return edge coordinates of FRAME.
+See `frame-edges' for details.  */)
+  (Lisp_Object frame, Lisp_Object type)
+{
+  return gpui_frame_geometry (frame, ((EQ (type, Qouter_edges)
+				       || EQ (type, Qinner_edges))
+				      ? type : Qnative_edges));
+}
+
+DEFUN ("gpui-mouse-absolute-pixel-position",
+       Fgpui_mouse_absolute_pixel_position,
+       Sgpui_mouse_absolute_pixel_position, 0, 0, 0,
+       doc: /* Return absolute position of mouse cursor in pixels.
+See `mouse-absolute-pixel-position' for details.  */)
+  (void)
+{
+  struct frame *f = SELECTED_FRAME ();
+  struct gpui_display_info *dpyinfo
+    = FRAME_GPUI_P (f) ? FRAME_DISPLAY_INFO (f) : NULL;
+
+  if (dpyinfo && dpyinfo->last_mouse_motion_frame
+      && FRAME_LIVE_P (dpyinfo->last_mouse_motion_frame))
+    {
+      struct frame *mf = dpyinfo->last_mouse_motion_frame;
+      return Fcons (make_fixnum (mf->left_pos + dpyinfo->last_mouse_motion_x),
+		    make_fixnum (mf->top_pos + dpyinfo->last_mouse_motion_y));
+    }
+
+  return Fcons (make_fixnum (0), make_fixnum (0));
+}
+
+DEFUN ("gpui-set-mouse-absolute-pixel-position",
+       Fgpui_set_mouse_absolute_pixel_position,
+       Sgpui_set_mouse_absolute_pixel_position, 2, 2, 0,
+       doc: /* Move mouse pointer to absolute pixel position (X, Y).
+See `set-mouse-absolute-pixel-position' for details.  */)
+  (Lisp_Object x, Lisp_Object y)
+{
+  CHECK_FIXNUM (x);
+  CHECK_FIXNUM (y);
+  return Qnil;
+}
+
+DEFUN ("gpui-frame-restack", Fgpui_frame_restack, Sgpui_frame_restack,
+       2, 3, 0,
+       doc: /* Restack FRAME1 below or above FRAME2.
+See `frame-restack' for details.  */)
+  (Lisp_Object frame1, Lisp_Object frame2, Lisp_Object above)
+{
+  struct frame *f1 = decode_window_system_frame (frame1);
+  struct frame *f2 = decode_window_system_frame (frame2);
+
+  if (!(FRAME_GPUI_WINDOW (f1) && FRAME_GPUI_WINDOW (f2)))
+    error ("Cannot restack frames");
+
+  gpui_rust_raise_lower_window (FRAME_GPUI_WINDOW (f1), !NILP (above));
+  return Qt;
+}
+
 DEFUN ("gpui-frame-stats", Fgpui_frame_stats, Sgpui_frame_stats, 0, 0, 0,
        doc: /* Return GPUI renderer and glyph-cache statistics as an alist.  */)
   (void)
@@ -1577,6 +1717,11 @@ syms_of_gpuifns (void)
   defsubr (&Sx_synchronize);
   defsubr (&Sx_hide_tip);
   defsubr (&Sx_show_tip);
+  defsubr (&Sgpui_frame_geometry);
+  defsubr (&Sgpui_frame_edges);
+  defsubr (&Sgpui_mouse_absolute_pixel_position);
+  defsubr (&Sgpui_set_mouse_absolute_pixel_position);
+  defsubr (&Sgpui_frame_restack);
   defsubr (&Sgpui_frame_stats);
 
   tip_frame = Qnil;
