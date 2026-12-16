@@ -308,7 +308,10 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  if (!f || ev.width <= 0 || ev.height <= 0)
 	    break;
 	  if (ev.width != FRAME_PIXEL_WIDTH (f)
-	      || ev.height != FRAME_PIXEL_HEIGHT (f))
+	      || ev.height != FRAME_PIXEL_HEIGHT (f)
+	      || (f->new_size_p
+		  && ((f->new_width >= 0 && ev.width != f->new_width)
+		      || (f->new_height >= 0 && ev.height != f->new_height))))
 	    {
 	      change_frame_size (f, ev.width, ev.height, false, true, false);
 	      SET_FRAME_GARBAGED (f);
@@ -1650,10 +1653,14 @@ gpui_set_window_size (struct frame *f, bool change_gravity,
 {
   ((void) change_gravity);
 
+  block_input ();
+
+  change_frame_size (f, width, height, false, false, false);
+
   if (FRAME_GPUI_WINDOW (f))
     gpui_rust_resize_window (FRAME_GPUI_WINDOW (f), width, height);
 
-  SET_FRAME_GARBAGED (f);
+  unblock_input ();
 }
 
 static void
