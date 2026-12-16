@@ -529,6 +529,75 @@ fn utf16_range_to_byte_range(s: &str, range: Range<usize>) -> Range<usize> {
     start_byte..end_byte.max(start_byte)
 }
 
+/// Return `(can_focus, should_activate, focus_on_open)` for a new window.
+///
+/// Emacs always creates frames with `visibility = nil` first (`x-create-frame-with-faces`),
+/// so GPUI view focus must attach whenever focus is allowed, even before mapping.
+fn initial_focus_policy(
+    no_accept_focus: bool,
+    no_focus_on_map: bool,
+    visible: bool,
+) -> (bool, bool, bool) {
+    let can_focus = !no_accept_focus;
+    let should_activate = can_focus && !no_focus_on_map;
+    let focus_on_open = should_activate && visible;
+    (can_focus, should_activate, focus_on_open)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopLevelResizeAction {
+    ResizeNative(i32, i32),
+    ResyncEmacs(i32, i32),
+    Noop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopLevelSizeState {
+    requested: (i32, i32),
+    compositor_sized: bool,
+}
+
+impl TopLevelSizeState {
+    fn new(width: i32, height: i32) -> Self {
+        Self {
+            requested: (width, height),
+            compositor_sized: false,
+        }
+    }
+
+    fn on_bounds_observed(&mut self, width: i32, height: i32) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        if (width - self.requested.0).abs() > 4 || (height - self.requested.1).abs() > 4 {
+            self.compositor_sized = true;
+            self.requested = (width, height);
+        }
+    }
+
+    fn plan_resize(
+        &mut self,
+        req_width: i32,
+        req_height: i32,
+        vp_width: i32,
+        vp_height: i32,
+        maximized_or_fullscreen: bool,
+    ) -> TopLevelResizeAction {
+        if self.compositor_sized || maximized_or_fullscreen {
+            if vp_width > 0 && vp_height > 0 && (vp_width != req_width || vp_height != req_height) {
+                TopLevelResizeAction::ResyncEmacs(vp_width, vp_height)
+            } else {
+                TopLevelResizeAction::Noop
+            }
+        } else {
+            let tw = req_width.max(1);
+            let th = req_height.max(1);
+            self.requested = (tw, th);
+            TopLevelResizeAction::ResizeNative(tw, th)
+        }
+    }
+}
+
 struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
@@ -537,8 +606,7 @@ struct EmacsWindowView {
     last_scale_factor: f32,
     no_accept_focus: bool,
     no_focus_on_map: bool,
-    requested_size: (i32, i32),
-    compositor_sized: bool,
+    size_state: TopLevelSizeState,
     marked_text: String,
     ime_cursor_rect: Bounds<Pixels>,
     focus_handle: FocusHandle,
@@ -1159,8 +1227,8 @@ async fn handle_commands(
                         ..Default::default()
                     })
                 };
-                let can_focus = !no_accept_focus;
-                let should_activate = can_focus && !no_focus_on_map;
+                let (can_focus, should_activate, focus_on_open) =
+                    initial_focus_policy(no_accept_focus, no_focus_on_map, visible);
 
                 let open_task = cx.update(|cx| {
                     let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
@@ -1211,12 +1279,7 @@ async fn handle_commands(
                                         let w = f32::from(sz.width).round() as i32;
                                         let h = f32::from(sz.height).round() as i32;
                                         if w > 0 && h > 0 {
-                                            if (w - view.requested_size.0).abs() > 4
-                                                || (h - view.requested_size.1).abs() > 4
-                                            {
-                                                view.compositor_sized = true;
-                                                view.requested_size = (w, h);
-                                            }
+                                            view.size_state.on_bounds_observed(w, h);
                                             push_event(GpuiEvent {
                                                 kind: GPUI_EVENT_RESIZE,
                                                 window_id,
@@ -1254,8 +1317,7 @@ async fn handle_commands(
                                     last_scale_factor: initial_sf,
                                     no_accept_focus,
                                     no_focus_on_map,
-                                    requested_size: (initial_w, initial_h),
-                                    compositor_sized: false,
+                                    size_state: TopLevelSizeState::new(initial_w, initial_h),
                                     marked_text: String::new(),
                                     ime_cursor_rect: Bounds::new(
                                         point(px(0.0), px(0.0)),
@@ -1274,7 +1336,7 @@ async fn handle_commands(
 
                 if let Ok(handle) = result {
                     windows.insert(window_id, handle);
-                    if should_activate && visible {
+                    if focus_on_open {
                         let _ = cx.update(|cx| cx.activate(true));
                         push_event(GpuiEvent {
                             kind: GPUI_EVENT_FOCUS,
@@ -1337,28 +1399,30 @@ async fn handle_commands(
                 height,
             } => {
                 if let Some(handle) = windows.get(&window_id) {
-                    let target_w = width.max(1);
-                    let target_h = height.max(1);
                     let _ = handle.update(cx, |view, window, _| {
-                        if view.compositor_sized
-                            || window.is_maximized()
-                            || window.is_fullscreen()
-                        {
-                            let sz = window.viewport_size();
-                            let vp_w = f32::from(sz.width).round() as i32;
-                            let vp_h = f32::from(sz.height).round() as i32;
-                            if vp_w > 0 && vp_h > 0 && (vp_w != width || vp_h != height) {
+                        let sz = window.viewport_size();
+                        let vp_w = f32::from(sz.width).round() as i32;
+                        let vp_h = f32::from(sz.height).round() as i32;
+                        match view.size_state.plan_resize(
+                            width,
+                            height,
+                            vp_w,
+                            vp_h,
+                            window.is_maximized() || window.is_fullscreen(),
+                        ) {
+                            TopLevelResizeAction::ResizeNative(tw, th) => {
+                                window.resize(size(px(tw as f32), px(th as f32)));
+                            }
+                            TopLevelResizeAction::ResyncEmacs(rw, rh) => {
                                 push_event(GpuiEvent {
                                     kind: GPUI_EVENT_RESIZE,
                                     window_id,
-                                    width: vp_w,
-                                    height: vp_h,
+                                    width: rw,
+                                    height: rh,
                                     ..Default::default()
                                 });
                             }
-                        } else {
-                            view.requested_size = (target_w, target_h);
-                            window.resize(size(px(target_w as f32), px(target_h as f32)));
+                            TopLevelResizeAction::Noop => {}
                         }
                     });
                 } else if let Some(&top_id) = child_to_parent.get(&window_id)
@@ -2849,5 +2913,41 @@ mod tests {
         );
         // Outside all children falls back to parent.
         assert_eq!(hit_test_children(1, &children, 5, 5), (1, 5, 5, None));
+    }
+
+    #[test]
+    fn initial_focus_policy_keeps_view_focus_when_created_invisible() {
+        assert_eq!(initial_focus_policy(false, false, false), (true, true, false));
+        assert_eq!(initial_focus_policy(false, false, true), (true, true, true));
+        assert_eq!(initial_focus_policy(false, true, true), (true, false, false));
+        assert_eq!(initial_focus_policy(true, false, true), (false, false, false));
+    }
+
+    #[test]
+    fn tiling_compositor_configure_blocks_startup_shrink_and_resyncs() {
+        let mut state = TopLevelSizeState::new(896, 862);
+        state.on_bounds_observed(896, 862);
+        assert!(!state.compositor_sized);
+        state.on_bounds_observed(1397, 1229);
+        assert!(state.compositor_sized);
+        assert_eq!(
+            state.plan_resize(896, 890, 1397, 1229, false),
+            TopLevelResizeAction::ResyncEmacs(1397, 1229)
+        );
+    }
+
+    #[test]
+    fn floating_window_resizes_until_maximized_or_compositor_sized() {
+        let mut state = TopLevelSizeState::new(896, 862);
+        state.on_bounds_observed(896, 862);
+        assert_eq!(
+            state.plan_resize(1000, 700, 896, 862, false),
+            TopLevelResizeAction::ResizeNative(1000, 700)
+        );
+        assert_eq!(state.requested, (1000, 700));
+        assert_eq!(
+            state.plan_resize(900, 600, 1920, 1080, true),
+            TopLevelResizeAction::ResyncEmacs(1920, 1080)
+        );
     }
 }

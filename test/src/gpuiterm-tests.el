@@ -1,0 +1,155 @@
+;;; gpuiterm-tests.el --- Tests for GPUI frontend  -*- lexical-binding: t -*-
+
+;; Copyright (C) 2026 Free Software Foundation, Inc.
+
+;; This file is part of GNU Emacs.
+
+;; GNU Emacs is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; GNU Emacs is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Regression tests for the GPUI window-system frontend.  Tests skip
+;; cleanly when run in batch mode (`make check') and run against the live
+;; GPUI backend under `./src/emacs -Q'.
+
+;;; Code:
+
+(require 'ert)
+
+(declare-function gpui-preedit-text "gpui-win" (event))
+(defvar gpui-preedit-overlay)
+
+(ert-deftest gpuiterm-tests-size-stable-on-theme-change ()
+  "Initial frame keeps non-shrunk size across `load-theme' and redisplay."
+  (skip-unless (eq (window-system) 'gpui))
+  (sit-for 0.3)
+  (let* ((f (selected-frame))
+         (init-w (frame-pixel-width f))
+         (init-h (frame-pixel-height f))
+         (prev-themes (copy-sequence custom-enabled-themes)))
+    (should (> init-w 200))
+    (should (> init-h 200))
+    (unwind-protect
+        (progn
+          (load-theme 'modus-vivendi t)
+          (redisplay t)
+          (sit-for 0.2)
+          (should (eq (car custom-enabled-themes) 'modus-vivendi))
+          (should (>= (frame-pixel-width f) init-w))
+          (should (>= (frame-pixel-height f) init-h)))
+      (disable-theme 'modus-vivendi)
+      (dolist (th prev-themes)
+        (load-theme th t)))))
+
+(ert-deftest gpuiterm-tests-monitors-and-hidpi ()
+  "Monitor attributes report GPUI geometry, mm-size, and scale factor."
+  (skip-unless (eq (window-system) 'gpui))
+  (sit-for 0.2)
+  (let ((mons (display-monitor-attributes-list)))
+    (should (consp mons))
+    (should (> (display-pixel-width) 0))
+    (should (> (display-pixel-height) 0))
+    (let ((primary (car mons)))
+      (should (equal (cdr (assq 'source primary)) "GPUI"))
+      (should (consp (assq 'geometry primary)))
+      (should (consp (assq 'workarea primary)))
+      (should (consp (assq 'mm-size primary)))
+      (should (> (cdr (assq 'scale-factor primary)) 0)))))
+
+(ert-deftest gpuiterm-tests-images-and-transforms ()
+  "GPUI reports supported image types and native rotation/scaling."
+  (skip-unless (eq (window-system) 'gpui))
+  (should (display-images-p))
+  (should (memq 'png image-types))
+  (should (memq 'svg image-types))
+  (should (memq 'scale (image-transforms-p)))
+  (should (memq 'rotate90 (image-transforms-p)))
+  (let* ((png-file (expand-file-name "etc/images/splash.png" source-directory))
+         (svg-file (expand-file-name "etc/images/splash.svg" source-directory))
+         (png (create-image png-file 'png nil :scale 0.25))
+         (rot (create-image png-file 'png nil :scale 0.25 :rotation 90))
+         (svg (create-image svg-file 'svg nil :width 64))
+         (png-sz (image-size png t))
+         (rot-sz (image-size rot t))
+         (svg-sz (image-size svg t)))
+    (should (> (car png-sz) 0))
+    (should (> (cdr png-sz) 0))
+    (should (equal rot-sz (cons (cdr png-sz) (car png-sz))))
+    (should (> (car svg-sz) 0))
+    (should (> (cdr svg-sz) 0))))
+
+(ert-deftest gpuiterm-tests-clipboard-selection ()
+  "GPUI clipboard selection round-trips UTF-8 text and ownership predicates."
+  (skip-unless (eq (window-system) 'gpui))
+  (gui-set-selection 'CLIPBOARD "Hello GPUI 世界")
+  (should (equal (gui-get-selection 'CLIPBOARD) "Hello GPUI 世界"))
+  (should (gui-backend-selection-owner-p 'CLIPBOARD))
+  (should (gui-backend-selection-exists-p 'CLIPBOARD)))
+
+(ert-deftest gpuiterm-tests-preedit-overlay ()
+  "GPUI IME preedit overlay is created and cleared cleanly."
+  (skip-unless (eq (window-system) 'gpui))
+  (with-temp-buffer
+    (insert "abc")
+    (unwind-protect
+        (progn
+          (gpui-preedit-text '(preedit-text (("ni" (ul . "white")))))
+          (should (overlayp gpui-preedit-overlay))
+          (should (equal (overlay-get gpui-preedit-overlay 'before-string) "ni"))
+          (gpui-preedit-text '(preedit-text nil))
+          (should-not gpui-preedit-overlay))
+      (when (overlayp gpui-preedit-overlay)
+        (delete-overlay gpui-preedit-overlay)
+        (setq gpui-preedit-overlay nil)))))
+
+(ert-deftest gpuiterm-tests-multi-frame-and-child-frame ()
+  "GPUI supports multiple frames, child frames, and z-group/position updates."
+  (skip-unless (eq (window-system) 'gpui))
+  (let* ((f0 (selected-frame))
+         (orig-count (length (frame-list)))
+         (f2 nil)
+         (cf nil))
+    (unwind-protect
+        (progn
+          (setq f2 (make-frame '((name . "GPUI-ERT-Multi")
+                                 (width . 50) (height . 15))))
+          (setq cf (make-frame `((parent-frame . ,f0)
+                                 (name . "GPUI-ERT-Child")
+                                 (left . 40) (top . 30)
+                                 (width . 30) (height . 8)
+                                 (undecorated . t)
+                                 (child-frame-border-width . 2)
+                                 (z-group . above))))
+          (sit-for 0.2)
+          (should (frame-live-p f2))
+          (should (frame-live-p cf))
+          (should (eq (frame-parent cf) f0))
+          (should (frame-parameter cf 'undecorated))
+          (should (eq (frame-parameter cf 'z-group) 'above))
+          (should (equal (frame-parameter cf 'child-frame-border-width) 2))
+          (set-frame-parameter cf 'z-group 'above-suspended)
+          (set-frame-parameter cf 'left 60)
+          (set-frame-parameter cf 'top 50)
+          (should (eq (frame-parameter cf 'z-group) 'above-suspended))
+          (should (equal (frame-parameter cf 'left) 60))
+          (should (equal (frame-parameter cf 'top) 50))
+          (iconify-frame f2)
+          (sit-for 0.1)
+          (make-frame-visible f2)
+          (sit-for 0.1))
+      (when (frame-live-p cf) (delete-frame cf t))
+      (when (frame-live-p f2) (delete-frame f2 t)))
+    (should (= (length (frame-list)) orig-count))))
+
+;;; gpuiterm-tests.el ends here
