@@ -20,6 +20,7 @@ pub enum PaintFont {
         font: Font,
         font_size: f32,
         force_width: Option<f32>,
+        char_x: Option<Arc<[(usize, f32)]>>,
     },
     Swash {
         font_handle: u32,
@@ -331,14 +332,43 @@ impl FontRegistry {
         self.fonts.remove(&handle);
     }
 
-    pub fn get_paint_font(&self, handle: u32, text: &str) -> Option<PaintFont> {
+    pub fn get_paint_font(
+        &mut self,
+        text_system: Option<&Arc<TextSystem>>,
+        handle: u32,
+        text: &str,
+    ) -> Option<PaintFont> {
         let f = self.fonts.get(&handle)?;
         match &f.backend {
-            FontBackend::Gpui { gpui_font, .. } => Some(PaintFont::Gpui {
-                font: gpui_font.clone(),
-                font_size: f.font_size,
-                force_width: force_width_for_text(f.is_monospace, f.space_width, text),
-            }),
+            FontBackend::Gpui { gpui_font, .. } => {
+                let font = gpui_font.clone();
+                let font_size = f.font_size;
+                let fallback_w = f.space_width;
+                let force_width = force_width_for_text(f.is_monospace, f.space_width, text);
+                let char_x = if force_width.is_none()
+                    && text.chars().nth(1).is_some()
+                    && let Some(ts) = text_system
+                {
+                    let mut offsets = Vec::new();
+                    let mut pen_x = 0i32;
+                    for (byte_idx, ch) in text.char_indices() {
+                        offsets.push((byte_idx, pen_x as f32));
+                        pen_x += self
+                            .lookup_char_metric(ts, handle, ch as u32)
+                            .map(|m| m.width)
+                            .unwrap_or(fallback_w);
+                    }
+                    Some(Arc::from(offsets))
+                } else {
+                    None
+                };
+                Some(PaintFont::Gpui {
+                    font,
+                    font_size,
+                    force_width,
+                    char_x,
+                })
+            }
             FontBackend::Swash(face) => Some(PaintFont::Swash {
                 font_handle: handle,
                 face: face.clone(),

@@ -135,6 +135,12 @@ gpui_main_entry (int argc, char **argv, int (*entry) (int, char **))
     return entry (argc, argv);
   gpui_event_fd = fd;
 
+  /* Match PGTK/Cairo linear grayscale antialiasing by default instead
+     of GPUI's high-contrast gamma-1.8 text shader; respect explicit
+     user environment overrides.  */
+  setenv ("GPUI_FONTS_GAMMA", "1.0", 0);
+  setenv ("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST", "0.0", 0);
+
   sigset_t block_set, orig_set;
   sigemptyset (&block_set);
   static const int masked_sigs[] = {
@@ -1347,14 +1353,6 @@ gpui_scroll_run (struct window *w, struct run *run)
   if (width > 0 && height > 0 && from_y != to_y)
     gpui_emit_copy_rect (f, x, from_y, x, to_y, width, height);
   unblock_input ();
-}
-
-static void
-gpui_shift_glyphs_for_insert (struct frame *f, int x, int y,
-			      int width, int height, int shift_by)
-{
-  if (width > 0 && height > 0 && shift_by != 0)
-    gpui_emit_copy_rect (f, x, y, x + shift_by, y, width, height);
 }
 
 static void
@@ -3455,7 +3453,7 @@ static struct redisplay_interface gpui_redisplay_interface =
     gpui_draw_window_cursor,
     gpui_draw_vertical_window_border,
     gpui_draw_window_divider,
-    gpui_shift_glyphs_for_insert,
+    NULL, /* shift_glyphs_for_insert */
     gpui_show_hourglass,
     gpui_hide_hourglass,
     gpui_default_font_parameter,

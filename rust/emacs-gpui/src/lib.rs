@@ -3737,7 +3737,8 @@ pub extern "C" fn gpui_rust_commit_ops(
 
     let mut scene_ops = Vec::with_capacity(raw_ops.len());
     {
-        let reg = rt.fonts.lock().ok();
+        let mut reg = rt.fonts.lock().ok();
+        let text_system = rt.text_system.get();
         for op in raw_ops {
             let clip = if op.has_clip != 0 {
                 Some(ClipRect {
@@ -3786,7 +3787,10 @@ pub extern "C" fn gpui_rust_commit_ops(
                     if text.is_empty() {
                         continue;
                     }
-                    match reg.as_deref().and_then(|r| r.get_paint_font(op.font_handle, &text)) {
+                    match reg
+                        .as_deref_mut()
+                        .and_then(|r| r.get_paint_font(text_system, op.font_handle, &text))
+                    {
                         Some(fonts::PaintFont::Swash {
                             font_handle,
                             face,
@@ -3808,6 +3812,7 @@ pub extern "C" fn gpui_rust_commit_ops(
                             font,
                             font_size,
                             force_width,
+                            char_x,
                         }) => scene_ops.push(SceneOp::TextRun {
                             x: op.x,
                             y: op.y,
@@ -3818,6 +3823,7 @@ pub extern "C" fn gpui_rust_commit_ops(
                             font,
                             font_size,
                             force_width,
+                            char_x,
                             text,
                             clip,
                         }),
@@ -3831,6 +3837,7 @@ pub extern "C" fn gpui_rust_commit_ops(
                             font: gpui::font("DejaVu Sans Mono"),
                             font_size: 14.0,
                             force_width: None,
+                            char_x: None,
                             text,
                             clip,
                         }),

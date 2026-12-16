@@ -105,6 +105,7 @@ pub enum SceneOp {
         font: Font,
         font_size: f32,
         force_width: Option<f32>,
+        char_x: Option<Arc<[(usize, f32)]>>,
         text: String,
         clip: Option<ClipRect>,
     },
@@ -258,6 +259,7 @@ impl SceneOp {
                 font,
                 font_size,
                 force_width,
+                char_x,
                 text,
                 clip,
             } => Some(SceneOp::TextRun {
@@ -270,6 +272,7 @@ impl SceneOp {
                 font: font.clone(),
                 font_size: *font_size,
                 force_width: *force_width,
+                char_x: char_x.clone(),
                 text: text.clone(),
                 clip: merge_clip(*clip),
             }),
@@ -546,7 +549,32 @@ fn push_coverage_rect(rects: &mut Vec<(i32, i32, i32, i32)>, mut r: (i32, i32, i
 }
 
 fn is_occluded_by_any(bounds: (i32, i32, i32, i32), fills: &[(i32, i32, i32, i32)]) -> bool {
-    fills.iter().any(|&f| rect_contains(f, bounds))
+    if fills.iter().any(|&f| rect_contains(f, bounds)) {
+        return true;
+    }
+    if bounds.2 <= 0 || bounds.3 <= 0 || fills.len() < 2 {
+        return false;
+    }
+    let x0 = bounds.0;
+    let y0 = bounds.1;
+    let x1 = bounds.0 + bounds.2;
+    let y1 = bounds.1 + bounds.3;
+    let mut covered_until = x0;
+    loop {
+        let mut extended = covered_until;
+        for &f in fills {
+            if f.2 > 0 && f.3 > 0 && f.1 <= y0 && f.1 + f.3 >= y1 && f.0 <= covered_until {
+                extended = extended.max(f.0 + f.2);
+            }
+        }
+        if extended >= x1 {
+            return true;
+        }
+        if extended <= covered_until {
+            return false;
+        }
+        covered_until = extended;
+    }
 }
 
 fn compact_occluded_ops(ops: &mut Vec<SceneOp>) {
@@ -924,6 +952,26 @@ pub fn paint_scene_offset(
     }
 }
 
+fn snapped_glyph_x(
+    char_x: &[(usize, f32)],
+    glyph_index: usize,
+    orig_x: f32,
+    cluster: &mut Option<(usize, f32, f32)>,
+) -> f32 {
+    if let Some((idx, base_orig_x, base_target_x)) = *cluster
+        && idx == glyph_index
+    {
+        return base_target_x + (orig_x - base_orig_x);
+    }
+    let target_x = match char_x.binary_search_by_key(&glyph_index, |&(b, _)| b) {
+        Ok(pos) => char_x[pos].1,
+        Err(pos) if pos > 0 => char_x[pos - 1].1,
+        Err(_) => orig_x,
+    };
+    *cluster = Some((glyph_index, orig_x, target_x));
+    target_x
+}
+
 fn paint_single_op(
     op: &SceneOp,
     ox: i32,
@@ -1015,6 +1063,7 @@ fn paint_single_op(
             font,
             font_size,
             force_width,
+            char_x,
             text,
             ..
         } => {
@@ -1047,8 +1096,18 @@ fn paint_single_op(
             let origin_x = px((*x + ox) as f32);
             let base_y = px((*baseline_y + oy) as f32);
             for run in &layout.runs {
+                let mut cluster: Option<(usize, f32, f32)> = None;
                 for glyph in &run.glyphs {
-                    let pos = point(origin_x + glyph.position.x, base_y + glyph.position.y);
+                    let gx = match char_x.as_deref() {
+                        Some(xs) => px(snapped_glyph_x(
+                            xs,
+                            glyph.index,
+                            f32::from(glyph.position.x),
+                            &mut cluster,
+                        )),
+                        None => glyph.position.x,
+                    };
+                    let pos = point(origin_x + gx, base_y + glyph.position.y);
                     if glyph.is_emoji {
                         let _ = window.paint_emoji(pos, run.font_id, glyph.id, layout.font_size);
                     } else {
@@ -1252,6 +1311,7 @@ mod tests {
                     font: gpui::font("DejaVu Sans Mono"),
                     font_size: 14.0,
                     force_width: Some(8.0),
+                    char_x: None,
                     text: "hello".to_string(),
                     clip: None,
                 },
@@ -1491,6 +1551,7 @@ mod tests {
                         font: font.clone(),
                         font_size: 14.0,
                         force_width: Some(8.0),
+                        char_x: None,
                         text: format!("line {r}"),
                         clip: None,
                     },
@@ -1524,6 +1585,7 @@ mod tests {
                         font: font.clone(),
                         font_size: 14.0,
                         force_width: Some(8.0),
+                        char_x: None,
                         text: format!("scrolled {step}"),
                         clip: None,
                     },
@@ -1554,6 +1616,7 @@ mod tests {
                 font,
                 font_size: 14.0,
                 force_width: Some(8.0),
+                char_x: None,
                 text: "wide old C function signature spanning split fills".to_string(),
                 clip: None,
             }],
@@ -1591,6 +1654,7 @@ mod tests {
                     font,
                     font_size: 14.0,
                     force_width: Some(8.0),
+                    char_x: None,
                     text: "old".to_string(),
                     clip: None,
                 },
@@ -1633,6 +1697,70 @@ mod tests {
         assert!(
             matches!((text_idx, eraser_idx), (Some(ti), Some(ei)) if ei > ti),
             "erasing FillRect over earlier TextRun must remain after CopyRect"
+        );
+    }
+
+    #[test]
+    fn snapped_glyph_x_aligns_drifting_proportional_runs_and_preserves_marks() {
+        // Cumulative Emacs integer positions: ASCII bytes at 0, 1, 2; 3-byte char at 2, next at 5.
+        let char_x = [(0usize, 0.0f32), (1, 9.0), (2, 18.0), (5, 36.0)];
+        let mut cluster = None;
+
+        // First glyph at byte 0 snaps to 0.0 (even if shaper gave 0.2).
+        assert_eq!(snapped_glyph_x(&char_x, 0, 0.2, &mut cluster), 0.0);
+        // Drifting proportional advance at byte 1 (e.g. 9.45 -> snapped to 9.0).
+        assert_eq!(snapped_glyph_x(&char_x, 1, 9.45, &mut cluster), 9.0);
+        // Multi-byte UTF-8 cluster starting at byte 2 (shaper at 18.9 -> snapped to 18.0).
+        assert_eq!(snapped_glyph_x(&char_x, 2, 18.9, &mut cluster), 18.0);
+        // Combining mark sharing glyph_index 2 preserves its relative sub-cluster offset (+1.5).
+        assert!((snapped_glyph_x(&char_x, 2, 20.4, &mut cluster) - 19.5).abs() < 1e-4);
+        // Next character at byte 5 snaps back to Emacs column 36.0 (shaper was 37.3).
+        assert_eq!(snapped_glyph_x(&char_x, 5, 37.3, &mut cluster), 36.0);
+    }
+
+    #[test]
+    fn flush_batch_prunes_text_covered_by_split_fills_of_differing_heights() {
+        let mut scene = WindowScene::default();
+        let font = gpui::font("DejaVu Sans Mono");
+        scene.apply_commit(
+            false,
+            vec![SceneOp::TextRun {
+                x: 16,
+                y: 1336,
+                w: 400,
+                h: 22,
+                baseline_y: 1351,
+                color_rgb: 0x000000,
+                font: font.clone(),
+                font_size: 14.0,
+                force_width: Some(8.0),
+                char_x: None,
+                text: "old minibuffer prompt".to_string(),
+                clip: None,
+            }],
+        );
+
+        // First, a shorter fill (h=20 < 22) must NOT prune the TextRun.
+        scene.apply_commit(
+            false,
+            vec![fill_op(0, 1336, 200, 20, 0xffffff), fill_op(200, 1336, 300, 26, 0xffffff)],
+        );
+        assert!(
+            scene.ops.iter().any(|op| matches!(op, SceneOp::TextRun { .. })),
+            "shorter FillRect (h=20) must not prune taller TextRun (h=22)"
+        );
+
+        // Adjacent fills of differing heights (h=22 and h=26) that both cover [1336, 1358) MUST prune it.
+        scene.apply_commit(
+            false,
+            vec![
+                fill_op(0, 1336, 200, 22, 0xffffff),
+                fill_op(200, 1336, 300, 26, 0xffffff),
+            ],
+        );
+        assert!(
+            !scene.ops.iter().any(|op| matches!(op, SceneOp::TextRun { .. })),
+            "split FillRects of differing heights covering full span should prune TextRun"
         );
     }
 }
