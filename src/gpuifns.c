@@ -18,8 +18,11 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <config.h>
 
+#include <stdlib.h>
+
 #include "lisp.h"
 #include "blockinput.h"
+#include "buffer.h"
 #include "frame.h"
 #include "window.h"
 #include "keyboard.h"
@@ -30,6 +33,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "gpuiterm.h"
 
 static Lisp_Object tip_frame;
+static Lisp_Object tip_timer;
+static Lisp_Object tip_last_frame;
+static Lisp_Object tip_last_string;
+static Lisp_Object tip_last_parms;
 
 static struct gpui_display_info *
 check_gpui_display_info (Lisp_Object object)
@@ -1068,11 +1075,162 @@ DEFUN ("x-synchronize", Fx_synchronize, Sx_synchronize, 1, 2, 0,
   return Qnil;
 }
 
+static Lisp_Object
+gpui_hide_tip (bool delete_p)
+{
+  if (!NILP (tip_timer))
+    {
+      calln (Qcancel_timer, tip_timer);
+      tip_timer = Qnil;
+    }
+
+  if (NILP (tip_frame))
+    return Qnil;
+
+  if (!FRAME_LIVE_P (XFRAME (tip_frame)))
+    {
+      tip_frame = Qnil;
+      tip_last_frame = Qnil;
+      tip_last_string = Qnil;
+      tip_last_parms = Qnil;
+      return Qnil;
+    }
+
+  if (!delete_p && !FRAME_VISIBLE_P (XFRAME (tip_frame)))
+    return Qnil;
+
+  specpdl_ref count = SPECPDL_INDEX ();
+  specbind (Qinhibit_redisplay, Qt);
+  specbind (Qinhibit_quit, Qt);
+
+  if (delete_p)
+    {
+      delete_frame (tip_frame, Qnil);
+      tip_frame = Qnil;
+      tip_last_frame = Qnil;
+      tip_last_string = Qnil;
+      tip_last_parms = Qnil;
+    }
+  else
+    gpui_unvisualize_frame (XFRAME (tip_frame));
+
+  return unbind_to (count, Qt);
+}
+
+static bool
+gpui_tip_pointer_in_parent (struct frame *parent, int *out_x, int *out_y)
+{
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (parent);
+  struct frame *mf = dpyinfo ? dpyinfo->last_mouse_motion_frame : NULL;
+
+  if (!mf || !FRAME_LIVE_P (mf))
+    return false;
+
+  int x = dpyinfo->last_mouse_motion_x;
+  int y = dpyinfo->last_mouse_motion_y;
+  struct frame *cur = mf;
+
+  while (cur && cur != parent)
+    {
+      x += cur->left_pos;
+      y += cur->top_pos;
+      cur = FRAME_PARENT_FRAME (cur);
+    }
+
+  if (cur != parent)
+    return false;
+
+  *out_x = x;
+  *out_y = y;
+  return true;
+}
+
+static void
+gpui_compute_tip_xy (struct frame *parent, Lisp_Object parms,
+		     int dx, int dy, int width, int height,
+		     int *out_x, int *out_y)
+{
+  Lisp_Object left = Fcdr (Fassq (Qleft, parms));
+  Lisp_Object top = Fcdr (Fassq (Qtop, parms));
+  Lisp_Object right = Fcdr (Fassq (Qright, parms));
+  Lisp_Object bottom = Fcdr (Fassq (Qbottom, parms));
+
+  int pw = max (FRAME_PIXEL_WIDTH (parent), 1);
+  int ph = max (FRAME_PIXEL_HEIGHT (parent), 1);
+  int ptr_x = min (pw / 4, max (0, pw - width));
+  int ptr_y = min (ph / 4, max (0, ph - height));
+
+  if ((!FIXNUMP (left) && !FIXNUMP (right))
+      || (!FIXNUMP (top) && !FIXNUMP (bottom)))
+    gpui_tip_pointer_in_parent (parent, &ptr_x, &ptr_y);
+
+  if (FIXNUMP (left))
+    *out_x = XFIXNUM (left);
+  else if (FIXNUMP (right))
+    *out_x = XFIXNUM (right) - width;
+  else if (ptr_x + dx + width <= pw)
+    *out_x = max (0, ptr_x + dx);
+  else if (ptr_x - dx - width >= 0)
+    *out_x = ptr_x - dx - width;
+  else
+    *out_x = max (0, pw - width);
+
+  if (FIXNUMP (top))
+    *out_y = XFIXNUM (top);
+  else if (FIXNUMP (bottom))
+    *out_y = XFIXNUM (bottom) - height;
+  else if (ptr_y + dy + height <= ph)
+    *out_y = max (0, ptr_y + dy);
+  else if (ptr_y - abs (dy) - height >= 0)
+    *out_y = ptr_y - abs (dy) - height;
+  else
+    *out_y = max (0, ph - height);
+
+  if (*out_x + width > pw)
+    *out_x = max (0, pw - width);
+  if (*out_y + height > ph)
+    *out_y = max (0, ph - height);
+  *out_x = max (0, *out_x);
+  *out_y = max (0, *out_y);
+}
+
+static bool
+gpui_tip_reuse_parms_match (Lisp_Object parms, Lisp_Object prev_parms)
+{
+  Lisp_Object prev = Fcopy_alist (prev_parms);
+
+  for (Lisp_Object tail = parms; CONSP (tail); tail = XCDR (tail))
+    {
+      Lisp_Object elt = XCAR (tail);
+      Lisp_Object parm = Fcar (elt);
+      if (!EQ (parm, Qleft) && !EQ (parm, Qtop)
+	  && !EQ (parm, Qright) && !EQ (parm, Qbottom))
+	{
+	  Lisp_Object last = Fassq (parm, prev);
+	  if (NILP (Fequal (Fcdr (elt), Fcdr (last))))
+	    return false;
+	}
+      prev = calln (Qassq_delete_all, parm, prev);
+    }
+
+  for (Lisp_Object tail = prev; CONSP (tail); tail = XCDR (tail))
+    {
+      Lisp_Object elt = XCAR (tail);
+      Lisp_Object parm = Fcar (elt);
+      if (!EQ (parm, Qleft) && !EQ (parm, Qtop)
+	  && !EQ (parm, Qright) && !EQ (parm, Qbottom)
+	  && !NILP (Fcdr (elt)))
+	return false;
+    }
+
+  return true;
+}
+
 DEFUN ("x-hide-tip", Fx_hide_tip, Sx_hide_tip, 0, 0, 0,
        doc: /* SKIP: real doc in xfns.c.  */)
   (void)
 {
-  return Qnil;
+  return gpui_hide_tip (!tooltip_reuse_hidden_frame);
 }
 
 DEFUN ("x-show-tip", Fx_show_tip, Sx_show_tip, 1, 6, 0,
@@ -1080,13 +1238,204 @@ DEFUN ("x-show-tip", Fx_show_tip, Sx_show_tip, 1, 6, 0,
   (Lisp_Object string, Lisp_Object frame, Lisp_Object parms,
    Lisp_Object timeout, Lisp_Object dx, Lisp_Object dy)
 {
-  ((void) string);
-  ((void) frame);
-  ((void) parms);
-  ((void) timeout);
-  ((void) dx);
-  ((void) dy);
-  return Qnil;
+  specpdl_ref count = SPECPDL_INDEX ();
+  int old_windows_or_buffers_changed = windows_or_buffers_changed;
+  AUTO_STRING (tip_buf_name, " *tip*");
+
+  specbind (Qinhibit_redisplay, Qt);
+
+  CHECK_STRING (string);
+  if (SCHARS (string) == 0)
+    string = make_unibyte_string (" ", 1);
+
+  if (NILP (frame))
+    frame = selected_frame;
+  struct frame *f = decode_window_system_frame (frame);
+  XSETFRAME (frame, f);
+
+  if (NILP (timeout))
+    timeout = Vx_show_tooltip_timeout;
+  CHECK_FIXNAT (timeout);
+
+  if (NILP (dx))
+    dx = make_fixnum (5);
+  else
+    CHECK_FIXNUM (dx);
+
+  if (NILP (dy))
+    dy = make_fixnum (10);
+  else
+    CHECK_FIXNUM (dy);
+
+  if (!NILP (tip_frame) && FRAME_LIVE_P (XFRAME (tip_frame)))
+    {
+      struct frame *tip_f = XFRAME (tip_frame);
+      if (FRAME_VISIBLE_P (tip_f)
+	  && EQ (frame, tip_last_frame)
+	  && !NILP (Fequal_including_properties (tip_last_string, string))
+	  && !NILP (Fequal (tip_last_parms, parms)))
+	{
+	  int tip_x = 0, tip_y = 0;
+	  if (!NILP (tip_timer))
+	    {
+	      calln (Qcancel_timer, tip_timer);
+	      tip_timer = Qnil;
+	    }
+	  gpui_compute_tip_xy (f, parms, XFIXNUM (dx), XFIXNUM (dy),
+			       FRAME_PIXEL_WIDTH (tip_f),
+			       FRAME_PIXEL_HEIGHT (tip_f),
+			       &tip_x, &tip_y);
+	  tip_f->left_pos = tip_x;
+	  tip_f->top_pos = tip_y;
+	  if (FRAME_GPUI_WINDOW (tip_f))
+	    gpui_rust_set_window_position (FRAME_GPUI_WINDOW (tip_f),
+					   tip_x, tip_y);
+	  goto start_timer;
+	}
+      else if (tooltip_reuse_hidden_frame && EQ (frame, tip_last_frame)
+	       && gpui_tip_reuse_parms_match (parms, tip_last_parms))
+	gpui_hide_tip (false);
+      else
+	gpui_hide_tip (true);
+    }
+  else
+    gpui_hide_tip (true);
+
+  tip_last_frame = frame;
+  tip_last_string = string;
+  tip_last_parms = Fcopy_alist (parms);
+
+  if (NILP (tip_frame) || !FRAME_LIVE_P (XFRAME (tip_frame)))
+    {
+      Lisp_Object tip_parms = Fcopy_alist (parms);
+      if (NILP (Fassq (Qname, tip_parms)))
+	tip_parms = Fcons (Fcons (Qname, build_string ("tooltip")), tip_parms);
+      if (NILP (Fassq (Qinternal_border_width, tip_parms)))
+	tip_parms = Fcons (Fcons (Qinternal_border_width, make_fixnum (3)),
+			   tip_parms);
+      if (NILP (Fassq (Qchild_frame_border_width, tip_parms)))
+	{
+	  Lisp_Object bw = Fcdr (Fassq (Qborder_width, tip_parms));
+	  tip_parms = Fcons (Fcons (Qchild_frame_border_width,
+				    FIXNUMP (bw) ? bw : make_fixnum (1)),
+			     tip_parms);
+	}
+      if (NILP (Fassq (Qforeground_color, tip_parms)))
+	tip_parms = Fcons (Fcons (Qforeground_color, build_string ("black")),
+			   tip_parms);
+      if (NILP (Fassq (Qbackground_color, tip_parms)))
+	tip_parms = Fcons (Fcons (Qbackground_color,
+				  build_string ("lightyellow")),
+			   tip_parms);
+      tip_parms = Fcons (Fcons (Qparent_frame, frame), tip_parms);
+      tip_parms = Fcons (Fcons (Qundecorated, Qt), tip_parms);
+      tip_parms = Fcons (Fcons (Qno_accept_focus, Qt), tip_parms);
+      tip_parms = Fcons (Fcons (Qno_focus_on_map, Qt), tip_parms);
+      tip_parms = Fcons (Fcons (Qz_group, Qabove), tip_parms);
+      tip_parms = Fcons (Fcons (Qminibuffer, Qnil), tip_parms);
+      tip_parms = Fcons (Fcons (Qvisibility, Qnil), tip_parms);
+      tip_parms = Fcons (Fcons (Qmenu_bar_lines, make_fixnum (0)), tip_parms);
+      tip_parms = Fcons (Fcons (Qtab_bar_lines, make_fixnum (0)), tip_parms);
+      tip_parms = Fcons (Fcons (Qtool_bar_lines, make_fixnum (0)), tip_parms);
+      tip_parms = Fcons (Fcons (Qvertical_scroll_bars, Qnil), tip_parms);
+      tip_parms = Fcons (Fcons (Qhorizontal_scroll_bars, Qnil), tip_parms);
+      tip_parms = Fcons (Fcons (Qleft_fringe, make_fixnum (0)), tip_parms);
+      tip_parms = Fcons (Fcons (Qright_fringe, make_fixnum (0)), tip_parms);
+      tip_parms = Fcons (Fcons (Qtooltip, Qt), tip_parms);
+
+      tip_frame = gpui_create_frame (tip_parms);
+      if (NILP (tip_frame))
+	return unbind_to (count, Qnil);
+
+      struct frame *tf = XFRAME (tip_frame);
+      tf->tooltip = true;
+      tf->wants_modeline = false;
+      tf->no_split = true;
+      store_frame_param (tf, Qtooltip, Qt);
+    }
+
+  struct frame *tip_f = XFRAME (tip_frame);
+  Lisp_Object window = FRAME_ROOT_WINDOW (tip_f);
+  Lisp_Object tip_buf = Fget_buffer_create (tip_buf_name, Qnil);
+  bset_left_margin_cols (XBUFFER (tip_buf), make_fixnum (0));
+  bset_right_margin_cols (XBUFFER (tip_buf), make_fixnum (0));
+  set_window_buffer (window, tip_buf, false, false);
+  struct window *w = XWINDOW (window);
+  w->pseudo_window_p = true;
+  Fset_window_parameter (window, Qno_other_window, Qt);
+
+  w->left_col = 0;
+  w->top_line = 0;
+  w->pixel_left = 0;
+  w->pixel_top = 0;
+
+  if (CONSP (Vx_max_tooltip_size)
+      && RANGED_FIXNUMP (1, XCAR (Vx_max_tooltip_size), INT_MAX)
+      && RANGED_FIXNUMP (1, XCDR (Vx_max_tooltip_size), INT_MAX))
+    {
+      w->total_cols = XFIXNAT (XCAR (Vx_max_tooltip_size));
+      w->total_lines = XFIXNAT (XCDR (Vx_max_tooltip_size));
+    }
+  else
+    {
+      w->total_cols = 80;
+      w->total_lines = 40;
+    }
+
+  w->pixel_width = w->total_cols * FRAME_COLUMN_WIDTH (tip_f);
+  w->pixel_height = w->total_lines * FRAME_LINE_HEIGHT (tip_f);
+  FRAME_TOTAL_COLS (tip_f) = w->total_cols;
+  adjust_frame_glyphs (tip_f);
+
+  specpdl_ref count_1 = SPECPDL_INDEX ();
+  struct buffer *old_buffer = current_buffer;
+  set_buffer_internal_1 (XBUFFER (w->contents));
+  bset_truncate_lines (current_buffer, Qnil);
+  specbind (Qinhibit_read_only, Qt);
+  specbind (Qinhibit_modification_hooks, Qt);
+  specbind (Qinhibit_point_motion_hooks, Qt);
+  Ferase_buffer ();
+  Finsert (1, &string);
+  clear_glyph_matrix (w->desired_matrix);
+  clear_glyph_matrix (w->current_matrix);
+  struct text_pos pos;
+  SET_TEXT_POS (pos, BEGV, BEGV_BYTE);
+  try_window (window, pos, TRY_WINDOW_IGNORE_FONTS_CHANGE);
+
+  Lisp_Object sz = Fwindow_text_pixel_size (window, Qnil, Qnil, Qnil,
+					    make_fixnum (w->pixel_height),
+					    Qnil, Qnil);
+  int ibw = max (FRAME_INTERNAL_BORDER_WIDTH (tip_f), 0);
+  int width = max ((int) XFIXNUM (Fcar (sz)) + 2 * ibw, 16);
+  int height = max ((int) XFIXNUM (Fcdr (sz)) + 2 * ibw, 16);
+  int tip_x = 0, tip_y = 0;
+
+  gpui_compute_tip_xy (f, parms, XFIXNUM (dx), XFIXNUM (dy),
+		       width, height, &tip_x, &tip_y);
+
+  tip_f->left_pos = tip_x;
+  tip_f->top_pos = tip_y;
+  FRAME_PIXEL_WIDTH (tip_f) = width;
+  FRAME_PIXEL_HEIGHT (tip_f) = height;
+  if (FRAME_GPUI_WINDOW (tip_f))
+    {
+      gpui_rust_set_window_position (FRAME_GPUI_WINDOW (tip_f), tip_x, tip_y);
+      gpui_rust_resize_window (FRAME_GPUI_WINDOW (tip_f), width, height);
+    }
+  gpui_visualize_frame (tip_f);
+
+  w->must_be_updated_p = true;
+  update_single_window (w);
+  flush_frame (tip_f);
+
+  set_buffer_internal_1 (old_buffer);
+  unbind_to (count_1, Qnil);
+  windows_or_buffers_changed = old_windows_or_buffers_changed;
+
+ start_timer:
+  tip_timer = calln (Qrun_at_time, timeout, Qnil, Qx_hide_tip);
+
+  return unbind_to (count, Qnil);
 }
 
 /* Must match frame_parms[] in frame.c in order and length (63 entries).  */
@@ -1162,6 +1511,10 @@ syms_of_gpuifns (void)
 {
   DEFSYM (Qalways, "always");
   DEFSYM (Qtrue_color, "true-color");
+  DEFSYM (Qx_hide_tip, "x-hide-tip");
+  DEFSYM (Qcancel_timer, "cancel-timer");
+  DEFSYM (Qrun_at_time, "run-at-time");
+  DEFSYM (Qassq_delete_all, "assq-delete-all");
 
   defsubr (&Sx_open_connection);
   defsubr (&Sx_close_connection);
@@ -1188,6 +1541,14 @@ syms_of_gpuifns (void)
 
   tip_frame = Qnil;
   staticpro (&tip_frame);
+  tip_timer = Qnil;
+  staticpro (&tip_timer);
+  tip_last_frame = Qnil;
+  staticpro (&tip_last_frame);
+  tip_last_string = Qnil;
+  staticpro (&tip_last_string);
+  tip_last_parms = Qnil;
+  staticpro (&tip_last_parms);
 
   DEFVAR_LISP ("x-max-tooltip-size", Vx_max_tooltip_size,
 	       doc: /* SKIP: real doc in xfns.c.  */);

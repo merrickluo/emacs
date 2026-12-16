@@ -152,4 +152,25 @@
       (when (frame-live-p f2) (delete-frame f2 t)))
     (should (= (length (frame-list)) orig-count))))
 
+(ert-deftest gpuiterm-tests-toolkit-theme ()
+  "GPUI sets `toolkit-theme' to either `light' or `dark'."
+  (skip-unless (eq (window-system) 'gpui))
+  (should (memq toolkit-theme '(light dark))))
+
+(ert-deftest gpuiterm-tests-drag-n-drop-binding ()
+  "GPUI binds `[drag-n-drop]' on `special-event-map'."
+  (skip-unless (eq (window-system) 'gpui))
+  (should (eq (lookup-key special-event-map [drag-n-drop])
+              #'gpui-drag-n-drop)))
+
+(ert-deftest gpuiterm-tests-tooltips ()
+  "GPUI `x-show-tip' displays tooltip child frame and `x-hide-tip' hides it."
+  (skip-unless (eq (window-system) 'gpui))
+  (unwind-protect
+      (progn
+        (x-show-tip "GPUI tip test" (selected-frame) nil 5 10 10)
+        (should (eq (x-hide-tip) t))
+        (should-not (x-hide-tip)))
+    (x-hide-tip)))
+
 ;;; gpuiterm-tests.el ends here

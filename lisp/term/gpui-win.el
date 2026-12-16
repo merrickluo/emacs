@@ -149,6 +149,19 @@
 
 (define-key special-event-map [preedit-text] #'gpui-preedit-text)
 
+(defun gpui-drag-n-drop (event)
+  "Handle drag-and-drop EVENT on GPUI frames."
+  (interactive "e")
+  (let* ((window (posn-window (event-start event)))
+         (files (nth 2 event))
+         (uris (mapcar (lambda (path) (concat "file:" path)) files))
+         (dnd-unescape-file-uris nil))
+    (when uris
+      (dnd-handle-multiple-urls window uris 'private)
+      (raise-frame (window-frame window)))))
+
+(define-key special-event-map [drag-n-drop] #'gpui-drag-n-drop)
+
 (cl-defmethod window-system-initialization (&context (window-system gpui)
                                             &optional display)
   "Initialize the GPUI window system.

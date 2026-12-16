@@ -405,6 +405,33 @@ gpui_take_event_text_lisp (uint32_t text_id)
   return str;
 }
 
+static Lisp_Object
+gpui_take_event_paths_lisp (uint32_t text_id)
+{
+  if (text_id == 0)
+    return Qnil;
+  size_t len = gpui_rust_take_event_text (text_id, NULL, 0);
+  if (len == 0)
+    return Qnil;
+
+  char *buf = xmalloc (len + 1);
+  size_t copied = gpui_rust_take_event_text (text_id, (uint8_t *) buf, len);
+  Lisp_Object list = Qnil;
+  size_t pos = 0;
+
+  buf[copied] = '\0';
+  while (pos < copied)
+    {
+      size_t seg_len = strnlen (buf + pos, copied - pos);
+      if (seg_len > 0)
+	list = Fcons (make_string (buf + pos, (ptrdiff_t) seg_len), list);
+      pos += seg_len + 1;
+    }
+
+  xfree (buf);
+  return Fnreverse (list);
+}
+
 static struct frame *
 gpui_route_key_target (struct gpui_display_info *dpyinfo, struct frame *f)
 {
@@ -634,6 +661,29 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 		XSETFRAME (ce.frame_or_window, f);
 		kbd_buffer_store_event_hold (&ce, hold_quit);
 		count++;
+	      }
+	  }
+	  break;
+
+	case GPUI_EVENT_APPEARANCE:
+	  inev.kind = TOOLKIT_THEME_CHANGED_EVENT;
+	  inev.arg = ev.focused ? Qdark : Qlight;
+	  break;
+
+	case GPUI_EVENT_DROP_FILES:
+	  if (!f || ev.code == 0)
+	    break;
+	  {
+	    Lisp_Object files = gpui_take_event_paths_lisp (ev.code);
+	    if (!NILP (files))
+	      {
+		inev.kind = DRAG_N_DROP_EVENT;
+		XSETFRAME (inev.frame_or_window, f);
+		XSETINT (inev.x, ev.width);
+		XSETINT (inev.y, ev.height);
+		inev.modifiers = gpui_modifiers_to_emacs (ev.modifiers);
+		inev.timestamp = ev.timestamp_ms;
+		inev.arg = files;
 	      }
 	  }
 	  break;
@@ -2804,6 +2854,8 @@ gpui_term_init (void)
 
   if (gpui_event_fd >= 0)
     add_keyboard_wait_descriptor (gpui_event_fd);
+
+  Vtoolkit_theme = gpui_rust_is_dark_appearance () ? Qdark : Qlight;
 
   gui_init_fringe (terminal->rif);
 
