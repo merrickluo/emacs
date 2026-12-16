@@ -8,5 +8,7 @@ name = "emacs_gpui"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+async-channel = "2.5"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+libc = "0.2"
