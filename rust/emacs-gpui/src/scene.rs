@@ -1,8 +1,9 @@
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    BorderStyle, Bounds, ContentMask, Corners, Edges, Font, Pixels, TextRun, UnderlineStyle,
-    Window, fill, point, px, quad, rgb, size, transparent_black,
+    BorderStyle, Bounds, ContentMask, Corners, Edges, Font, Pixels, RenderImage, TextRun,
+    UnderlineStyle, Window, fill, point, px, quad, rgb, size, transparent_black,
 };
 
 pub const GPUI_OP_FILL_RECT: u32 = 1;
@@ -10,6 +11,8 @@ pub const GPUI_OP_STROKE_RECT: u32 = 2;
 pub const GPUI_OP_TEXT_RUN: u32 = 3;
 pub const GPUI_OP_UNDERLINE: u32 = 4;
 pub const GPUI_OP_COPY_RECT: u32 = 5;
+pub const GPUI_OP_FRINGE: u32 = 6;
+pub const GPUI_OP_IMAGE: u32 = 7;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -34,6 +37,7 @@ pub struct GpuiDrawOp {
     pub has_clip: u8,
     pub wavy: u8,
     pub _pad: u16,
+    pub image_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +72,7 @@ impl ClipRect {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum SceneOp {
     FillRect {
         x: i32,
@@ -118,6 +122,23 @@ pub enum SceneOp {
         h: i32,
         bg_rgb: u32,
     },
+    FringeBitmap {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color_rgb: u32,
+        rows: Arc<[u16]>,
+        clip: Option<ClipRect>,
+    },
+    Image {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        image: Arc<RenderImage>,
+        clip: Option<ClipRect>,
+    },
 }
 
 impl SceneOp {
@@ -130,6 +151,12 @@ impl SceneOp {
                 x, y, w, h, clip, ..
             }
             | SceneOp::TextRun {
+                x, y, w, h, clip, ..
+            }
+            | SceneOp::FringeBitmap {
+                x, y, w, h, clip, ..
+            }
+            | SceneOp::Image {
                 x, y, w, h, clip, ..
             } => (*x, *y, *w, *h, *clip),
             SceneOp::Underline {
@@ -241,6 +268,38 @@ impl SceneOp {
                 thickness: *thickness,
                 color_rgb: *color_rgb,
                 wavy: *wavy,
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::FringeBitmap {
+                x,
+                y,
+                w,
+                h,
+                color_rgb,
+                rows,
+                clip,
+            } => Some(SceneOp::FringeBitmap {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                color_rgb: *color_rgb,
+                rows: rows.clone(),
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::Image {
+                x,
+                y,
+                w,
+                h,
+                image,
+                clip,
+            } => Some(SceneOp::Image {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                image: image.clone(),
                 clip: merge_clip(*clip),
             }),
             SceneOp::CopyRect { .. } => None,
@@ -418,7 +477,9 @@ pub fn paint_scene(ops: &[SceneOp], window: &mut Window) {
             SceneOp::FillRect { clip, .. }
             | SceneOp::StrokeRect { clip, .. }
             | SceneOp::TextRun { clip, .. }
-            | SceneOp::Underline { clip, .. } => clip.map(ClipRect::to_content_mask),
+            | SceneOp::Underline { clip, .. }
+            | SceneOp::FringeBitmap { clip, .. }
+            | SceneOp::Image { clip, .. } => clip.map(ClipRect::to_content_mask),
             SceneOp::CopyRect { .. } => None,
         };
         window.with_content_mask(mask, |window| paint_single_op(op, window));
@@ -548,6 +609,73 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                     }
                 }
             }
+        }
+        SceneOp::FringeBitmap {
+            x,
+            y,
+            w,
+            h,
+            color_rgb,
+            rows,
+            ..
+        } => {
+            let width = (*w).clamp(0, 16) as usize;
+            let height = (*h).max(0) as usize;
+            if width == 0 || height == 0 {
+                return;
+            }
+            let color = rgb(*color_rgb);
+            for (r_idx, &bits) in rows.iter().take(height).enumerate() {
+                let mut cx = 0usize;
+                while cx < width {
+                    let on = ((bits >> (width - 1 - cx)) & 1) != 0;
+                    if !on {
+                        cx += 1;
+                        continue;
+                    }
+                    let start = cx;
+                    while cx < width && ((bits >> (width - 1 - cx)) & 1) != 0 {
+                        cx += 1;
+                    }
+                    let bounds = Bounds::new(
+                        point(px((x + start as i32) as f32), px((y + r_idx as i32) as f32)),
+                        size(px((cx - start) as f32), px(1.0)),
+                    );
+                    window.paint_quad(fill(bounds, color));
+                }
+            }
+        }
+        SceneOp::Image {
+            x,
+            y,
+            w,
+            h,
+            image,
+            clip,
+        } => {
+            if *w <= 0 || *h <= 0 {
+                return;
+            }
+            let image_bounds = Bounds::new(
+                point(px(*x as f32), px(*y as f32)),
+                size(px(*w as f32), px(*h as f32)),
+            );
+            let bounds = clip
+                .map(|c| {
+                    Bounds::new(
+                        point(px(c.x as f32), px(c.y as f32)),
+                        size(px(c.w.max(0) as f32), px(c.h.max(0) as f32)),
+                    )
+                })
+                .unwrap_or(image_bounds);
+            let _ = window.paint_image(
+                bounds,
+                image_bounds,
+                Corners::default(),
+                image.clone(),
+                0,
+                false,
+            );
         }
         SceneOp::CopyRect { .. } => {}
     }
@@ -679,5 +807,56 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn copy_rect_translates_fringe_and_image_ops() {
+        let mut scene = WindowScene::default();
+        let rows: Arc<[u16]> = Arc::from([0b11110000u16, 0b00001111u16]);
+        scene.apply_commit(
+            false,
+            vec![SceneOp::FringeBitmap {
+                x: 2,
+                y: 20,
+                w: 8,
+                h: 2,
+                color_rgb: 0x445566,
+                rows,
+                clip: None,
+            }],
+        );
+        scene.apply_commit(
+            false,
+            vec![SceneOp::CopyRect {
+                src_x: 0,
+                src_y: 20,
+                dst_x: 0,
+                dst_y: 40,
+                w: 16,
+                h: 20,
+                bg_rgb: 0xffffff,
+            }],
+        );
+        let moved = scene.ops.iter().find_map(|op| match op {
+            SceneOp::FringeBitmap {
+                x, y, w, h, clip, ..
+            } if *y == 40 => Some((*x, *y, *w, *h, *clip)),
+            _ => None,
+        });
+        assert_eq!(
+            moved,
+            Some((
+                2,
+                40,
+                8,
+                2,
+                Some(ClipRect {
+                    x: 0,
+                    y: 40,
+                    w: 16,
+                    h: 20
+                })
+            ))
+        );
     }
 }

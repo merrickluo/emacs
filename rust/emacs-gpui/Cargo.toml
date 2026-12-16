@@ -11,4 +11,5 @@ crate-type = ["cdylib", "rlib"]
 async-channel = "2.5"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25", default-features = false }
 libc = "0.2"

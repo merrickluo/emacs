@@ -134,7 +134,9 @@ enum gpui_draw_op_kind
   GPUI_OP_STROKE_RECT = 2,
   GPUI_OP_TEXT_RUN = 3,
   GPUI_OP_UNDERLINE = 4,
-  GPUI_OP_COPY_RECT = 5
+  GPUI_OP_COPY_RECT = 5,
+  GPUI_OP_FRINGE = 6,
+  GPUI_OP_IMAGE = 7
 };
 
 struct gpui_draw_op
@@ -159,6 +161,7 @@ struct gpui_draw_op
   uint8_t has_clip;
   uint8_t wavy;
   uint16_t _pad;
+  uint64_t image_id;
 };
 
 extern uint32_t gpui_abi_version (void);
@@ -202,6 +205,10 @@ extern void gpui_rust_commit_ops (uint64_t window_id,
                                   size_t op_count,
                                   const uint8_t *text_buf,
                                   size_t text_len);
+extern uint64_t gpui_rust_image_upload (uint32_t width, uint32_t height,
+                                        const uint8_t *bgra_pixels,
+                                        size_t byte_len);
+extern void gpui_rust_image_release (uint64_t image_id);
 
 #ifdef __cplusplus
 }

@@ -13,15 +13,16 @@ use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, CursorStyle, DisplayId, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, QuitMode, Render, ScrollDelta, ScrollEvent, Styled, Subscription, TextSystem,
-    TitlebarOptions, TouchPhase, Window, WindowBounds, WindowHandle, WindowOptions, canvas, div,
-    px, rgb, size,
+    Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription,
+    TextSystem, TitlebarOptions, TouchPhase, Window, WindowBounds, WindowHandle, WindowOptions,
+    canvas, div, px, rgb, size,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
 use scene::{
-    ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN,
-    GPUI_OP_UNDERLINE, GpuiDrawOp, SceneOp, WindowScene, paint_scene, sanitize_line_text,
+    ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_FRINGE, GPUI_OP_IMAGE,
+    GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE, GpuiDrawOp, SceneOp, WindowScene,
+    paint_scene, sanitize_line_text,
 };
 
 pub const GPUI_EVENT_NONE: u32 = 0;
@@ -154,6 +155,9 @@ enum GpuiCommand {
         clear_bg_rgb: u32,
         ops: Vec<SceneOp>,
     },
+    DropImage {
+        image: Arc<RenderImage>,
+    },
     Shutdown,
 }
 
@@ -165,10 +169,12 @@ struct RuntimeState {
     ready: (Mutex<bool>, Condvar),
     exited: (Mutex<bool>, Condvar),
     next_window_id: AtomicU64,
+    next_image_id: AtomicU64,
     screen_width: AtomicI32,
     screen_height: AtomicI32,
     window_scales: Mutex<HashMap<u64, f64>>,
     monitors: Mutex<Vec<CachedMonitor>>,
+    images: Mutex<HashMap<u64, Arc<RenderImage>>>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
     fonts: Mutex<FontRegistry>,
@@ -195,10 +201,12 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         ready: (Mutex::new(false), Condvar::new()),
         exited: (Mutex::new(false), Condvar::new()),
         next_window_id: AtomicU64::new(1),
+        next_image_id: AtomicU64::new(1),
         screen_width: AtomicI32::new(1920),
         screen_height: AtomicI32::new(1080),
         window_scales: Mutex::new(HashMap::new()),
         monitors: Mutex::new(Vec::new()),
+        images: Mutex::new(HashMap::new()),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
         fonts: Mutex::new(FontRegistry::new()),
@@ -840,6 +848,11 @@ async fn handle_commands(
                     });
                 }
             }
+            GpuiCommand::DropImage { image } => {
+                let _ = cx.update(|cx| {
+                    cx.drop_image(image, None);
+                });
+            }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |_, window, _| {
@@ -1373,6 +1386,40 @@ pub extern "C" fn gpui_rust_commit_ops(
                     h: op.height,
                     bg_rgb: op.color_rgb,
                 }),
+                GPUI_OP_FRINGE => {
+                    let start = op.text_offset as usize;
+                    let end = start.saturating_add(op.text_len as usize);
+                    let row_count = (op.height.max(0) as usize).min((end - start) / 2);
+                    if end <= text_buf.len() && start <= end && row_count > 0 {
+                        let rows: Vec<u16> = text_buf[start..start + row_count * 2]
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                            .collect();
+                        scene_ops.push(SceneOp::FringeBitmap {
+                            x: op.x,
+                            y: op.y,
+                            w: op.width,
+                            h: op.height,
+                            color_rgb: op.color_rgb,
+                            rows: Arc::from(rows),
+                            clip,
+                        });
+                    }
+                }
+                GPUI_OP_IMAGE => {
+                    if let Ok(images) = rt.images.lock()
+                        && let Some(image) = images.get(&op.image_id)
+                    {
+                        scene_ops.push(SceneOp::Image {
+                            x: op.x,
+                            y: op.y,
+                            w: op.width,
+                            h: op.height,
+                            image: image.clone(),
+                            clip,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -1384,6 +1431,69 @@ pub extern "C" fn gpui_rust_commit_ops(
         clear_bg_rgb,
         ops: scene_ops,
     });
+}
+
+fn build_render_image(width: u32, height: u32, bgra_pixels: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || bgra_pixels.len() != expected {
+        return None;
+    }
+    let rgba_img = image::RgbaImage::from_raw(width, height, bgra_pixels)?;
+    let frame = image::Frame::new(rgba_img);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_image_upload(
+    width: u32,
+    height: u32,
+    bgra_pixels: *const u8,
+    byte_len: usize,
+) -> u64 {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    if bgra_pixels.is_null() || width == 0 || height == 0 {
+        return 0;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return 0;
+    };
+    if byte_len != expected {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bgra_pixels, byte_len) }.to_vec();
+    let Some(image) = build_render_image(width, height, bytes) else {
+        return 0;
+    };
+    let id = rt.next_image_id.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = rt.images.lock() {
+        map.insert(id, image);
+        id
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_image_release(image_id: u64) {
+    if image_id == 0 {
+        return;
+    }
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let removed = rt
+        .images
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&image_id));
+    if let Some(image) = removed {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::DropImage { image });
+    }
 }
 
 #[cfg(test)]
@@ -1516,5 +1626,13 @@ mod tests {
             translate_keystroke(&ks("f1", None, Modifiers::default())),
             Some((0xffbe, 0, 1))
         );
+    }
+
+    #[test]
+    fn builds_render_image_from_bgra_pixels() {
+        assert!(build_render_image(0, 4, vec![]).is_none());
+        assert!(build_render_image(2, 2, vec![0; 8]).is_none());
+        let img = build_render_image(2, 2, vec![255; 16]).expect("valid 2x2 image");
+        assert_eq!(img.frame_count(), 1);
     }
 }
