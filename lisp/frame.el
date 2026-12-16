@@ -2978,6 +2978,8 @@ If DISPLAY is omitted or nil, it defaults to the selected frame's display."
 		  (&optional terminal))
 (declare-function android-display-monitor-attributes-list "androidfns.c"
                   (&optional terminal))
+(declare-function gpui-display-monitor-attributes-list "gpuifns.c"
+                  (&optional terminal))
 
 (defun display-monitor-attributes-list (&optional display)
   "Return a list of physical monitor attributes on DISPLAY.
@@ -3037,6 +3039,8 @@ monitors."
       (haiku-display-monitor-attributes-list display))
      ((eq frame-type 'android)
       (android-display-monitor-attributes-list display))
+     ((eq frame-type 'gpui)
+      (gpui-display-monitor-attributes-list display))
      (t
       (let ((geometry (list 0 0 (display-pixel-width display)
 			    (display-pixel-height display))))

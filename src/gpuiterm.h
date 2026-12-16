@@ -147,6 +147,10 @@ struct gpui_output
 
   bool_bf hourglass_p : 1;
 
+  double scale_factor;
+  double scroll_accum_x;
+  double scroll_accum_y;
+
   struct font *font;
 
   /* Per-frame scene staging buffer committed at update_end / flush.  */
@@ -231,6 +235,8 @@ extern void gpui_iconify_frame (struct frame *f);
 extern void gpui_visualize_frame (struct frame *f);
 extern void gpui_unvisualize_frame (struct frame *f);
 extern void gpui_free_frame_resources (struct frame *f);
+extern double gpui_frame_scale_factor (struct frame *f);
+extern void gpui_init_frame_cursors (struct frame *f);
 
 extern void syms_of_gpuiterm (void);
 extern void syms_of_gpuifns (void);

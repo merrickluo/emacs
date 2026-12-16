@@ -447,6 +447,7 @@ gpui_create_frame (Lisp_Object parms)
   f->output_method = output_gpui;
   f->output_data.gpui = xzalloc (sizeof *f->output_data.gpui);
   f->output_data.gpui->bg_rgb = 0xffffff;
+  f->output_data.gpui->scale_factor = 1.0;
 
   fset_icon_name (f, gui_display_get_arg (dpyinfo, parms, Qicon_name,
 					  "iconName", "Title",
@@ -455,6 +456,7 @@ gpui_create_frame (Lisp_Object parms)
     fset_icon_name (f, Qnil);
 
   FRAME_DISPLAY_INFO (f) = dpyinfo;
+  gpui_init_frame_cursors (f);
   record_unwind_protect (do_unwind_create_frame, frame);
 
   if (BASE_EQ (name, Qunbound) || NILP (name) || !STRINGP (name))
@@ -565,6 +567,11 @@ gpui_create_frame (Lisp_Object parms)
     xsignal1 (Qerror, build_unibyte_string ("Could not create GPUI window"));
 
   FRAME_GPUI_WINDOW (f) = window_id;
+  {
+    double sf = gpui_rust_get_window_scale_factor (window_id);
+    if (sf > 0.0)
+      FRAME_OUTPUT_DATA (f)->scale_factor = sf;
+  }
 
   Vframe_list = Fcons (frame, Vframe_list);
 
@@ -714,6 +721,80 @@ DEFUN ("x-display-mm-height", Fx_display_mm_height, Sx_display_mm_height,
   int32_t w = 1920, h = 1080;
   gpui_rust_get_screen_size (&w, &h);
   return make_fixnum ((EMACS_INT) (h / (dpyinfo->resy / 25.4)));
+}
+
+DEFUN ("gpui-display-monitor-attributes-list",
+       Fgpui_display_monitor_attributes_list,
+       Sgpui_display_monitor_attributes_list,
+       0, 1, 0,
+       doc: /* Return a list of physical monitor attributes on TERMINAL.
+See `display-monitor-attributes-list' for the format of the returned
+list.  */)
+  (Lisp_Object terminal)
+{
+  struct gpui_display_info *dpyinfo = check_gpui_display_info (terminal);
+  struct gpui_monitor_info raw[16];
+  size_t count = gpui_rust_get_monitors (raw, countof (raw));
+
+  if (count == 0)
+    return Qnil;
+
+  int n_monitors = (int) count;
+  int primary_monitor = 0;
+  struct MonitorInfo *monitors = xzalloc (n_monitors * sizeof *monitors);
+  Lisp_Object monitor_frames = make_nil_vector (n_monitors);
+
+  for (int i = 0; i < n_monitors; i++)
+    {
+      struct MonitorInfo *mi = &monitors[i];
+      double sf = raw[i].scale_factor > 0.0 ? raw[i].scale_factor : 1.0;
+
+      if (raw[i].is_primary)
+	primary_monitor = i;
+
+      mi->geom.x = raw[i].x;
+      mi->geom.y = raw[i].y;
+      mi->geom.width = raw[i].width;
+      mi->geom.height = raw[i].height;
+      mi->work.x = raw[i].work_x;
+      mi->work.y = raw[i].work_y;
+      mi->work.width = raw[i].work_width;
+      mi->work.height = raw[i].work_height;
+      mi->scale_factor = sf;
+      mi->mm_width = (int) (raw[i].width / (dpyinfo->resx / 25.4));
+      mi->mm_height = (int) (raw[i].height / (dpyinfo->resy / 25.4));
+      mi->name = xstrdup (raw[i].name[0] ? raw[i].name : "GPUI-0");
+    }
+
+  Lisp_Object tail, frame;
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *f = XFRAME (frame);
+      if (FRAME_GPUI_P (f)
+	  && FRAME_DISPLAY_INFO (f) == dpyinfo
+	  && !FRAME_TOOLTIP_P (f))
+	{
+	  int idx = primary_monitor;
+	  for (int i = 0; i < n_monitors; i++)
+	    {
+	      if (f->left_pos >= monitors[i].geom.x
+		  && f->left_pos < monitors[i].geom.x + monitors[i].geom.width
+		  && f->top_pos >= monitors[i].geom.y
+		  && f->top_pos < monitors[i].geom.y + monitors[i].geom.height)
+		{
+		  idx = i;
+		  break;
+		}
+	    }
+	  ASET (monitor_frames, idx, Fcons (frame, AREF (monitor_frames, idx)));
+	}
+    }
+
+  Lisp_Object attributes_list
+    = make_monitor_attribute_list (monitors, n_monitors, primary_monitor,
+				   monitor_frames, "GPUI");
+  free_monitors (monitors, n_monitors);
+  return attributes_list;
 }
 
 DEFUN ("x-display-backing-store", Fx_display_backing_store,
@@ -918,6 +999,7 @@ syms_of_gpuifns (void)
   defsubr (&Sx_display_pixel_height);
   defsubr (&Sx_display_mm_width);
   defsubr (&Sx_display_mm_height);
+  defsubr (&Sgpui_display_monitor_attributes_list);
   defsubr (&Sx_display_backing_store);
   defsubr (&Sx_display_save_under);
   defsubr (&Sx_display_planes);

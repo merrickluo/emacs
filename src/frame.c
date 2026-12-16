@@ -7242,7 +7242,7 @@ have changed.  */)
 #ifdef HAVE_WINDOW_SYSTEM
 
 # if (defined USE_GTK || defined HAVE_PGTK || defined HAVE_NS || defined HAVE_XINERAMA \
-      || defined HAVE_XRANDR)
+      || defined HAVE_XRANDR || defined HAVE_GPUI)
 void
 free_monitors (struct MonitorInfo *monitors, int n_monitors)
 {
@@ -7282,7 +7282,7 @@ make_monitor_attribute_list (struct MonitorInfo *monitors,
 
       attributes = Fcons (Fcons (Qframes, AREF (monitor_frames, i)),
 			  attributes);
-#ifdef HAVE_PGTK
+#if defined HAVE_PGTK || defined HAVE_GPUI
       attributes = Fcons (Fcons (Qscale_factor, make_float (mi->scale_factor)),
 			  attributes);
 #endif

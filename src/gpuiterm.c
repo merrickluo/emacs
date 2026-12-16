@@ -18,6 +18,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 
 #include <config.h>
 
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -264,6 +265,108 @@ gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
     }
 }
 
+static void
+gpui_note_mouse_movement (struct frame *f, int x, int y, Time timestamp)
+{
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
+  struct gpui_rect *r = &dpyinfo->last_mouse_glyph;
+
+  dpyinfo->last_mouse_movement_time = timestamp;
+  dpyinfo->last_mouse_motion_frame = f;
+  dpyinfo->last_mouse_motion_x = x;
+  dpyinfo->last_mouse_motion_y = y;
+
+  if (hlinfo->mouse_face_hidden)
+    {
+      hlinfo->mouse_face_hidden = false;
+      clear_mouse_face (hlinfo);
+    }
+
+  if (f != dpyinfo->last_mouse_glyph_frame
+      || x < r->x || x >= r->x + r->width
+      || y < r->y || y >= r->y + r->height)
+    {
+      Lisp_Object frame;
+
+      f->mouse_moved = true;
+      previous_help_echo_string = help_echo_string;
+      help_echo_string = Qnil;
+
+      note_mouse_highlight (f, x, y);
+      remember_mouse_glyph (f, x, y, r);
+      dpyinfo->last_mouse_glyph_frame = f;
+
+      if (!NILP (help_echo_string) || !NILP (previous_help_echo_string))
+	{
+	  XSETFRAME (frame, f);
+	  gen_help_event (help_echo_string, frame, help_echo_window,
+			  help_echo_object, help_echo_pos);
+	}
+    }
+}
+
+static void
+gpui_emit_scroll_event (struct frame *f, struct gpui_event *ev,
+			bool horizontal, double delta,
+			struct input_event *hold_quit, int *count)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  int unit = max (horizontal ? FRAME_COLUMN_WIDTH (f) : FRAME_LINE_HEIGHT (f),
+		  1);
+  struct input_event inev;
+  double *accum = horizontal ? &out->scroll_accum_x : &out->scroll_accum_y;
+  bool emit = false;
+  Lisp_Object nlines_obj = Qnil;
+  double report_delta = delta;
+
+  if (ev->scroll_precise)
+    {
+      if (mwheel_coalesce_scroll_events)
+	{
+	  *accum += delta;
+	  if (fabs (*accum) >= unit)
+	    {
+	      EMACS_INT steps = (EMACS_INT) (fabs (*accum) / unit);
+	      nlines_obj = make_fixnum (steps);
+	      report_delta = *accum;
+	      *accum -= (*accum >= 0 ? (double) steps * unit
+				     : -(double) steps * unit);
+	      emit = true;
+	    }
+	}
+      else
+	emit = true;
+    }
+  else
+    {
+      if (!mwheel_coalesce_scroll_events)
+	report_delta = delta * unit;
+      emit = true;
+    }
+
+  if (!emit)
+    return;
+
+  EVENT_INIT (inev);
+  inev.kind = horizontal ? HORIZ_WHEEL_EVENT : WHEEL_EVENT;
+  inev.modifiers = (gpui_modifiers_to_emacs (ev->modifiers)
+		    | (report_delta >= 0.0 ? up_modifier : down_modifier));
+  XSETINT (inev.x, ev->width);
+  XSETINT (inev.y, ev->height);
+  XSETFRAME (inev.frame_or_window, f);
+  inev.timestamp = ev->timestamp_ms;
+  if (ev->scroll_precise || !mwheel_coalesce_scroll_events)
+    inev.arg = list3 (nlines_obj,
+		      make_float (horizontal ? report_delta : 0.0),
+		      make_float (horizontal ? 0.0 : report_delta));
+  else
+    inev.arg = Qnil;
+
+  kbd_buffer_store_event_hold (&inev, hold_quit);
+  (*count)++;
+}
+
 static int
 gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 {
@@ -288,6 +391,14 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	case GPUI_EVENT_KEY:
 	  if (!f)
 	    break;
+	  {
+	    Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
+	    if (!hlinfo->mouse_face_hidden && INTEGERP (Vmouse_highlight))
+	      {
+		clear_mouse_face (hlinfo);
+		hlinfo->mouse_face_hidden = true;
+	      }
+	  }
 	  inev.code = ev.code;
 	  if (ev.is_non_ascii)
 	    inev.kind = NON_ASCII_KEYSTROKE_EVENT;
@@ -338,6 +449,84 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	      inev.timestamp = ev.timestamp_ms;
 	      XSETFRAME (inev.frame_or_window, f);
 	    }
+	  break;
+
+	case GPUI_EVENT_MOUSE_BUTTON:
+	  if (!f || ev.code == 0)
+	    break;
+	  {
+	    int btn = (int) ev.code;
+	    bool pressed = ev.focused != 0;
+
+	    dpyinfo->last_mouse_motion_frame = f;
+	    dpyinfo->last_mouse_motion_x = ev.width;
+	    dpyinfo->last_mouse_motion_y = ev.height;
+	    dpyinfo->last_mouse_movement_time = ev.timestamp_ms;
+	    dpyinfo->last_mouse_frame = f;
+
+	    if (pressed)
+	      dpyinfo->grabbed |= (1 << btn);
+	    else
+	      dpyinfo->grabbed &= ~(1 << btn);
+
+	    f->mouse_moved = false;
+	    dpyinfo->last_mouse_glyph_frame = NULL;
+
+	    inev.kind = MOUSE_CLICK_EVENT;
+	    inev.code = btn - 1;
+	    inev.modifiers = (gpui_modifiers_to_emacs (ev.modifiers)
+			      | (pressed ? down_modifier : up_modifier));
+	    XSETINT (inev.x, ev.width);
+	    XSETINT (inev.y, ev.height);
+	    XSETFRAME (inev.frame_or_window, f);
+	    inev.timestamp = ev.timestamp_ms;
+	    inev.arg = Qnil;
+	  }
+	  break;
+
+	case GPUI_EVENT_MOUSE_MOVE:
+	  if (!f)
+	    break;
+	  gpui_note_mouse_movement (f, ev.width, ev.height, ev.timestamp_ms);
+	  break;
+
+	case GPUI_EVENT_MOUSE_EXIT:
+	  if (!f)
+	    break;
+	  note_mouse_highlight (f, -1, -1);
+	  dpyinfo->last_mouse_glyph_frame = NULL;
+	  break;
+
+	case GPUI_EVENT_SCROLL:
+	  if (!f)
+	    break;
+	  if (ev.delta_y != 0.0)
+	    gpui_emit_scroll_event (f, &ev, false, ev.delta_y,
+				    hold_quit, &count);
+	  if (ev.delta_x != 0.0)
+	    gpui_emit_scroll_event (f, &ev, true, ev.delta_x,
+				    hold_quit, &count);
+	  break;
+
+	case GPUI_EVENT_TOUCH_END:
+	  if (!f)
+	    break;
+	  FRAME_OUTPUT_DATA (f)->scroll_accum_x = 0.0;
+	  FRAME_OUTPUT_DATA (f)->scroll_accum_y = 0.0;
+	  inev.kind = TOUCH_END_EVENT;
+	  XSETINT (inev.x, ev.width);
+	  XSETINT (inev.y, ev.height);
+	  XSETFRAME (inev.frame_or_window, f);
+	  inev.timestamp = ev.timestamp_ms;
+	  break;
+
+	case GPUI_EVENT_SCALE_CHANGED:
+	  if (!f || ev.delta_x <= 0.0)
+	    break;
+	  FRAME_OUTPUT_DATA (f)->scale_factor = ev.delta_x;
+	  dpyinfo->resx = 96.0 * ev.delta_x;
+	  dpyinfo->resy = 96.0 * ev.delta_x;
+	  SET_FRAME_GARBAGED (f);
 	  break;
 
 	default:
@@ -1472,11 +1661,99 @@ gpui_destroy_fringe_bitmap (int which)
   ((void) which);
 }
 
+#define GPUI_CURSOR_HANDLE(code) ((Emacs_Cursor) (intptr_t) ((code) + 1))
+
+static uint32_t
+gpui_cursor_handle_to_style (Emacs_Cursor cursor)
+{
+  uintptr_t raw = (uintptr_t) cursor;
+  return raw > 0 ? (uint32_t) (raw - 1) : GPUI_CURSOR_DEFAULT;
+}
+
+void
+gpui_init_frame_cursors (struct frame *f)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+
+  out->text_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_TEXT);
+  out->nontext_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_DEFAULT);
+  out->modeline_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_DEFAULT);
+  out->hand_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_HAND);
+  out->hourglass_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_WAIT);
+  out->horizontal_drag_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_H_RESIZE);
+  out->vertical_drag_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_V_RESIZE);
+  out->left_edge_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_LEFT_EDGE);
+  out->right_edge_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_RIGHT_EDGE);
+  out->top_edge_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_TOP_EDGE);
+  out->bottom_edge_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_BOTTOM_EDGE);
+  out->top_left_corner_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_TOP_LEFT);
+  out->top_right_corner_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_TOP_RIGHT);
+  out->bottom_left_corner_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_BOTTOM_LEFT);
+  out->bottom_right_corner_cursor
+    = GPUI_CURSOR_HANDLE (GPUI_CURSOR_BOTTOM_RIGHT);
+  out->no_cursor = GPUI_CURSOR_HANDLE (GPUI_CURSOR_HIDDEN);
+  out->current_cursor = out->nontext_cursor;
+
+  if (dpyinfo && !dpyinfo->text_cursor)
+    {
+      dpyinfo->text_cursor = out->text_cursor;
+      dpyinfo->nontext_cursor = out->nontext_cursor;
+      dpyinfo->modeline_cursor = out->modeline_cursor;
+      dpyinfo->hand_cursor = out->hand_cursor;
+      dpyinfo->hourglass_cursor = out->hourglass_cursor;
+      dpyinfo->horizontal_drag_cursor = out->horizontal_drag_cursor;
+      dpyinfo->vertical_drag_cursor = out->vertical_drag_cursor;
+      dpyinfo->left_edge_cursor = out->left_edge_cursor;
+      dpyinfo->right_edge_cursor = out->right_edge_cursor;
+      dpyinfo->top_edge_cursor = out->top_edge_cursor;
+      dpyinfo->bottom_edge_cursor = out->bottom_edge_cursor;
+      dpyinfo->top_left_corner_cursor = out->top_left_corner_cursor;
+      dpyinfo->top_right_corner_cursor = out->top_right_corner_cursor;
+      dpyinfo->bottom_left_corner_cursor = out->bottom_left_corner_cursor;
+      dpyinfo->bottom_right_corner_cursor = out->bottom_right_corner_cursor;
+      dpyinfo->no_cursor = out->no_cursor;
+    }
+}
+
+double
+gpui_frame_scale_factor (struct frame *f)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (out && out->scale_factor > 0.0)
+    return out->scale_factor;
+  return 1.0;
+}
+
 static void
 gpui_define_frame_cursor (struct frame *f, Emacs_Cursor cursor)
 {
-  ((void) f);
-  ((void) cursor);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out)
+    return;
+
+  if (!f->pointer_invisible && !out->hourglass_p
+      && out->current_cursor != cursor && FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_cursor (FRAME_GPUI_WINDOW (f),
+				 gpui_cursor_handle_to_style (cursor));
+
+  out->current_cursor = cursor;
+}
+
+static void
+gpui_toggle_invisible_pointer (struct frame *f, bool invisible)
+{
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out)
+    return;
+
+  f->pointer_invisible = invisible;
+  if (FRAME_GPUI_WINDOW (f) && !out->hourglass_p)
+    {
+      Emacs_Cursor cursor = invisible ? out->no_cursor : out->current_cursor;
+      gpui_rust_set_window_cursor (FRAME_GPUI_WINDOW (f),
+				   gpui_cursor_handle_to_style (cursor));
+    }
 }
 
 static void
@@ -1488,13 +1765,24 @@ gpui_ring_bell (struct frame *f)
 static void
 gpui_show_hourglass (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || out->hourglass_p)
+    return;
+  out->hourglass_p = true;
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_cursor (FRAME_GPUI_WINDOW (f), GPUI_CURSOR_WAIT);
 }
 
 static void
 gpui_hide_hourglass (struct frame *f)
 {
-  ((void) f);
+  struct gpui_output *out = FRAME_OUTPUT_DATA (f);
+  if (!out || !out->hourglass_p)
+    return;
+  out->hourglass_p = false;
+  if (FRAME_GPUI_WINDOW (f) && !f->pointer_invisible)
+    gpui_rust_set_window_cursor (FRAME_GPUI_WINDOW (f),
+				 gpui_cursor_handle_to_style (out->current_cursor));
 }
 
 static void
@@ -1747,13 +2035,51 @@ gpui_mouse_position (struct frame **fp, int insist, Lisp_Object *bar_window,
 		     enum scroll_bar_part *part, Lisp_Object *x,
 		     Lisp_Object *y, Time *timestamp)
 {
-  ((void) insist);
-  ((void) bar_window);
-  ((void) part);
-  ((void) x);
-  ((void) y);
-  ((void) timestamp);
-  *fp = NULL;
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (*fp);
+  struct frame *f1 = NULL;
+  Lisp_Object tail, frame;
+
+  block_input ();
+
+  FOR_EACH_FRAME (tail, frame)
+    {
+      struct frame *f = XFRAME (frame);
+      if (FRAME_GPUI_P (f) && FRAME_DISPLAY_INFO (f) == dpyinfo)
+	f->mouse_moved = false;
+    }
+
+  if (gui_mouse_grabbed (dpyinfo)
+      && !EQ (track_mouse, Qdropping)
+      && !EQ (track_mouse, Qdrag_source)
+      && dpyinfo->last_mouse_frame
+      && FRAME_LIVE_P (dpyinfo->last_mouse_frame))
+    f1 = dpyinfo->last_mouse_frame;
+  else if (dpyinfo->last_mouse_motion_frame
+	   && FRAME_LIVE_P (dpyinfo->last_mouse_motion_frame))
+    f1 = dpyinfo->last_mouse_motion_frame;
+  else if (insist > 0 && FRAME_GPUI_P (SELECTED_FRAME ()))
+    f1 = SELECTED_FRAME ();
+
+  if (!f1 || !FRAME_GPUI_P (f1))
+    {
+      *fp = NULL;
+      unblock_input ();
+      return;
+    }
+
+  remember_mouse_glyph (f1, dpyinfo->last_mouse_motion_x,
+			dpyinfo->last_mouse_motion_y,
+			&dpyinfo->last_mouse_glyph);
+  dpyinfo->last_mouse_glyph_frame = f1;
+
+  *bar_window = Qnil;
+  *part = scroll_bar_nowhere;
+  *fp = f1;
+  XSETINT (*x, dpyinfo->last_mouse_motion_x);
+  XSETINT (*y, dpyinfo->last_mouse_motion_y);
+  *timestamp = dpyinfo->last_mouse_movement_time;
+
+  unblock_input ();
 }
 
 void
@@ -2088,6 +2414,7 @@ gpui_term_init (void)
   terminal->free_pixmap = gpui_free_pixmap;
   terminal->frame_raise_lower_hook = gpui_frame_raise_lower;
   terminal->get_focus_frame = gpui_get_focus_frame;
+  terminal->toggle_invisible_pointer_hook = gpui_toggle_invisible_pointer;
 
   if (current_kboard == initial_kboard)
     current_kboard = terminal->kboard;
