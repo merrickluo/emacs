@@ -173,4 +173,27 @@
         (should-not (x-hide-tip)))
     (x-hide-tip)))
 
+(ert-deftest gpuiterm-tests-scroll-bars ()
+  "GPUI vertical and horizontal scroll bars enable and update cleanly."
+  (skip-unless (eq (window-system) 'gpui))
+  (should x-toolkit-scroll-bars)
+  (let ((orig-v scroll-bar-mode)
+        (orig-h horizontal-scroll-bar-mode))
+    (unwind-protect
+        (with-temp-buffer
+          (switch-to-buffer (current-buffer))
+          (dotimes (_ 80)
+            (insert (make-string 160 ?a) "\n"))
+          (setq truncate-lines t)
+          (scroll-bar-mode 1)
+          (horizontal-scroll-bar-mode 1)
+          (redisplay t)
+          (sit-for 0.1)
+          (should (memq (frame-parameter (selected-frame) 'vertical-scroll-bars)
+                        '(left right t)))
+          (should (frame-parameter (selected-frame) 'horizontal-scroll-bars))
+          (should (window-scroll-bars)))
+      (horizontal-scroll-bar-mode (if orig-h 1 -1))
+      (scroll-bar-mode (if orig-v 1 -1)))))
+
 ;;; gpuiterm-tests.el ends here

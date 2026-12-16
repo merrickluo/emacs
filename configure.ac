@@ -4269,6 +4269,9 @@ if test "${with_toolkit_scroll_bars}" != "no"; then
   elif test "${HAVE_BE_APP}" = "yes"; then
     AC_DEFINE([USE_TOOLKIT_SCROLL_BARS])
     USE_TOOLKIT_SCROLL_BARS=yes
+  elif test "${HAVE_GPUI}" = "yes"; then
+    AC_DEFINE([USE_TOOLKIT_SCROLL_BARS])
+    USE_TOOLKIT_SCROLL_BARS=yes
   fi
 elif test "${window_system}" != "x11" && test "${window_system}" != "none"; then
   AC_MSG_ERROR([Non-toolkit scroll bars are not implemented for your system])

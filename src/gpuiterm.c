@@ -688,6 +688,57 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  }
 	  break;
 
+	case GPUI_EVENT_SCROLL_BAR:
+	  if (!f)
+	    break;
+	  {
+	    struct scroll_bar *bar = NULL;
+	    for (Lisp_Object b = FRAME_SCROLL_BARS (f);
+		 !NILP (b); b = XSCROLL_BAR (b)->next)
+	      {
+		if (XSCROLL_BAR (b)->bar_id == ev.code)
+		  {
+		    bar = XSCROLL_BAR (b);
+		    break;
+		  }
+	      }
+	    if (!bar)
+	      break;
+
+	    bool horiz = bar->horizontal;
+	    inev.kind = horiz
+	      ? HORIZONTAL_SCROLL_BAR_CLICK_EVENT
+	      : SCROLL_BAR_CLICK_EVENT;
+	    inev.code = 0;
+	    inev.modifiers = 0;
+	    inev.timestamp = ev.timestamp_ms;
+	    inev.frame_or_window = bar->window;
+	    XSETINT (inev.x, ev.width);
+	    XSETINT (inev.y, ev.height);
+	    switch (ev.modifiers)
+	      {
+	      case GPUI_SB_ABOVE_BEFORE:
+		inev.part = horiz
+		  ? scroll_bar_before_handle
+		  : scroll_bar_above_handle;
+		break;
+	      case GPUI_SB_BELOW_AFTER:
+		inev.part = horiz
+		  ? scroll_bar_after_handle
+		  : scroll_bar_below_handle;
+		break;
+	      case GPUI_SB_HANDLE:
+		inev.part = horiz
+		  ? scroll_bar_horizontal_handle
+		  : scroll_bar_handle;
+		break;
+	      default:
+		inev.part = scroll_bar_end_scroll;
+		break;
+	      }
+	  }
+	  break;
+
 	default:
 	  break;
 	}
@@ -2528,42 +2579,263 @@ gpui_implicitly_set_name (struct frame *f, Lisp_Object arg, Lisp_Object oldval)
     gpui_set_name (f, arg, false);
 }
 
+static uint32_t gpui_next_scroll_bar_id = 1;
+
+static void
+gpui_sync_scroll_bars (struct frame *f)
+{
+  if (!f || !FRAME_GPUI_WINDOW (f))
+    return;
+
+  size_t count = 0;
+  for (Lisp_Object b = FRAME_SCROLL_BARS (f);
+       !NILP (b); b = XSCROLL_BAR (b)->next)
+    count++;
+
+  uint32_t fg = (uint32_t) (FRAME_FOREGROUND_PIXEL (f) & 0x00ffffffu);
+  uint32_t bg = FRAME_OUTPUT_DATA (f)->bg_rgb & 0x00ffffffu;
+
+  if (count == 0)
+    {
+      gpui_rust_set_scroll_bars (FRAME_GPUI_WINDOW (f), NULL, 0);
+      return;
+    }
+
+  struct gpui_scroll_bar_spec *specs = xnmalloc (count, sizeof *specs);
+  size_t i = 0;
+  for (Lisp_Object b = FRAME_SCROLL_BARS (f);
+       !NILP (b) && i < count; b = XSCROLL_BAR (b)->next, i++)
+    {
+      struct scroll_bar *bar = XSCROLL_BAR (b);
+      specs[i] = (struct gpui_scroll_bar_spec) {
+	.bar_id = bar->bar_id,
+	.x = bar->left,
+	.y = bar->top,
+	.width = bar->width,
+	.height = bar->height,
+	.whole = bar->total,
+	.portion = bar->page_size,
+	.position = bar->position,
+	.fg_rgb = fg,
+	.bg_rgb = bg,
+	.horizontal = bar->horizontal ? 1 : 0,
+      };
+    }
+
+  gpui_rust_set_scroll_bars (FRAME_GPUI_WINDOW (f), specs, count);
+  xfree (specs);
+}
+
+static void
+gpui_unlink_condemned_scroll_bar (struct frame *f, Lisp_Object barobj)
+{
+  struct scroll_bar *bar = XSCROLL_BAR (barobj);
+
+  if (NILP (bar->prev))
+    {
+      if (EQ (FRAME_SCROLL_BARS (f), barobj))
+	return;
+      else if (EQ (FRAME_CONDEMNED_SCROLL_BARS (f), barobj))
+	fset_condemned_scroll_bars (f, bar->next);
+      else
+	emacs_abort ();
+    }
+  else
+    XSCROLL_BAR (bar->prev)->next = bar->next;
+
+  if (!NILP (bar->next))
+    XSCROLL_BAR (bar->next)->prev = bar->prev;
+
+  bar->next = FRAME_SCROLL_BARS (f);
+  bar->prev = Qnil;
+  fset_scroll_bars (f, barobj);
+  if (!NILP (bar->next))
+    XSETVECTOR (XSCROLL_BAR (bar->next)->prev, bar);
+}
+
+static struct scroll_bar *
+gpui_create_scroll_bar (struct window *w, int left, int top,
+			int width, int height, bool horizontal_p)
+{
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  struct scroll_bar *bar
+    = ALLOCATE_PSEUDOVECTOR (struct scroll_bar, prev, PVEC_OTHER);
+  Lisp_Object barobj;
+
+  XSETWINDOW (bar->window, w);
+  bar->left = left;
+  bar->top = top;
+  bar->width = width;
+  bar->height = height;
+  bar->horizontal = horizontal_p;
+  bar->bar_id = gpui_next_scroll_bar_id++;
+  if (gpui_next_scroll_bar_id == 0)
+    gpui_next_scroll_bar_id++;
+
+  bar->next = FRAME_SCROLL_BARS (f);
+  bar->prev = Qnil;
+  XSETVECTOR (barobj, bar);
+  fset_scroll_bars (f, barobj);
+  if (!NILP (bar->next))
+    XSETVECTOR (XSCROLL_BAR (bar->next)->prev, bar);
+
+  return bar;
+}
+
 static void
 gpui_condemn_scroll_bars (struct frame *f)
 {
-  ((void) f);
+  if (!NILP (FRAME_SCROLL_BARS (f)))
+    {
+      if (!NILP (FRAME_CONDEMNED_SCROLL_BARS (f)))
+	{
+	  Lisp_Object last = FRAME_SCROLL_BARS (f);
+	  while (!NILP (XSCROLL_BAR (last)->next))
+	    last = XSCROLL_BAR (last)->next;
+	  XSCROLL_BAR (last)->next = FRAME_CONDEMNED_SCROLL_BARS (f);
+	  XSCROLL_BAR (FRAME_CONDEMNED_SCROLL_BARS (f))->prev = last;
+	}
+      fset_condemned_scroll_bars (f, FRAME_SCROLL_BARS (f));
+      fset_scroll_bars (f, Qnil);
+    }
 }
 
 static void
 gpui_redeem_scroll_bar (struct window *w)
 {
-  ((void) w);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+
+  if (!NILP (w->vertical_scroll_bar) && WINDOW_HAS_VERTICAL_SCROLL_BAR (w))
+    gpui_unlink_condemned_scroll_bar (f, w->vertical_scroll_bar);
+  if (!NILP (w->horizontal_scroll_bar) && WINDOW_HAS_HORIZONTAL_SCROLL_BAR (w))
+    gpui_unlink_condemned_scroll_bar (f, w->horizontal_scroll_bar);
 }
 
 static void
 gpui_judge_scroll_bars (struct frame *f)
 {
-  ((void) f);
+  Lisp_Object bar = FRAME_CONDEMNED_SCROLL_BARS (f);
+  bool removed = !NILP (bar);
+
+  fset_condemned_scroll_bars (f, Qnil);
+  for (Lisp_Object next; !NILP (bar); bar = next)
+    {
+      struct scroll_bar *b = XSCROLL_BAR (bar);
+      if (WINDOWP (b->window))
+	{
+	  struct window *w = XWINDOW (b->window);
+	  if (b->horizontal)
+	    wset_horizontal_scroll_bar (w, Qnil);
+	  else
+	    wset_vertical_scroll_bar (w, Qnil);
+	}
+      next = b->next;
+      b->next = Qnil;
+      b->prev = Qnil;
+    }
+
+  if (removed)
+    gpui_sync_scroll_bars (f);
 }
 
 static void
 gpui_set_vertical_scroll_bar (struct window *w, int portion,
 			      int whole, int position)
 {
-  ((void) w);
-  ((void) portion);
-  ((void) whole);
-  ((void) position);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  int top, height;
+  window_box (w, ANY_AREA, NULL, &top, NULL, &height);
+  int left = WINDOW_SCROLL_BAR_AREA_X (w);
+  int width = WINDOW_SCROLL_BAR_AREA_WIDTH (w);
+
+  block_input ();
+  bool changed = false;
+  struct scroll_bar *bar;
+  if (NILP (w->vertical_scroll_bar))
+    {
+      bar = gpui_create_scroll_bar (w, left, top, width, height, false);
+      Lisp_Object barobj;
+      XSETVECTOR (barobj, bar);
+      wset_vertical_scroll_bar (w, barobj);
+      changed = true;
+    }
+  else
+    {
+      bar = XSCROLL_BAR (w->vertical_scroll_bar);
+      gpui_unlink_condemned_scroll_bar (f, w->vertical_scroll_bar);
+      if (bar->left != left || bar->top != top
+	  || bar->width != width || bar->height != height)
+	{
+	  bar->left = left;
+	  bar->top = top;
+	  bar->width = width;
+	  bar->height = height;
+	  changed = true;
+	}
+    }
+
+  if (bar->total != whole || bar->page_size != portion
+      || bar->position != position)
+    {
+      bar->total = whole;
+      bar->page_size = portion;
+      bar->position = position;
+      changed = true;
+    }
+
+  if (changed)
+    gpui_sync_scroll_bars (f);
+  unblock_input ();
 }
 
 static void
 gpui_set_horizontal_scroll_bar (struct window *w, int portion,
 				int whole, int position)
 {
-  ((void) w);
-  ((void) portion);
-  ((void) whole);
-  ((void) position);
+  struct frame *f = XFRAME (WINDOW_FRAME (w));
+  int left, width;
+  window_box (w, ANY_AREA, &left, NULL, &width, NULL);
+  int top = WINDOW_SCROLL_BAR_AREA_Y (w);
+  int height = WINDOW_SCROLL_BAR_AREA_HEIGHT (w);
+
+  block_input ();
+  bool changed = false;
+  struct scroll_bar *bar;
+  if (NILP (w->horizontal_scroll_bar))
+    {
+      bar = gpui_create_scroll_bar (w, left, top, width, height, true);
+      Lisp_Object barobj;
+      XSETVECTOR (barobj, bar);
+      wset_horizontal_scroll_bar (w, barobj);
+      changed = true;
+    }
+  else
+    {
+      bar = XSCROLL_BAR (w->horizontal_scroll_bar);
+      gpui_unlink_condemned_scroll_bar (f, w->horizontal_scroll_bar);
+      if (bar->left != left || bar->top != top
+	  || bar->width != width || bar->height != height)
+	{
+	  bar->left = left;
+	  bar->top = top;
+	  bar->width = width;
+	  bar->height = height;
+	  changed = true;
+	}
+    }
+
+  if (bar->total != whole || bar->page_size != portion
+      || bar->position != position)
+    {
+      bar->total = whole;
+      bar->page_size = portion;
+      bar->position = position;
+      changed = true;
+    }
+
+  if (changed)
+    gpui_sync_scroll_bars (f);
+  unblock_input ();
 }
 
 static void
@@ -2885,7 +3157,7 @@ syms_of_gpuiterm (void)
 
   DEFVAR_LISP ("x-toolkit-scroll-bars", Vx_toolkit_scroll_bars,
      doc: /* SKIP: real doc in xterm.c.  */);
-  Vx_toolkit_scroll_bars = Qnil;
+  Vx_toolkit_scroll_bars = Qt;
 
   Fprovide (Qgpui, Qnil);
 }

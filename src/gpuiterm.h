@@ -187,6 +187,7 @@ struct scroll_bar
   int total;
   bool horizontal;
   int page_size;
+  uint32_t bar_id;
 } GCALIGNED_STRUCT;
 
 #define XSCROLL_BAR(vec) ((struct scroll_bar *) XVECTOR (vec))
