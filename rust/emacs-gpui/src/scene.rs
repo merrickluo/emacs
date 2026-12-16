@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use gpui::{
     BorderStyle, Bounds, ContentMask, Corners, Edges, Font, LineLayout, Pixels, RenderImage,
-    TextRun, UnderlineStyle, Window, fill, point, px, quad, rgb, size, transparent_black,
+    SharedString, TextRun, UnderlineStyle, Window, fill, point, px, quad, rgb, size,
+    transparent_black,
 };
 
 pub const GPUI_OP_FILL_RECT: u32 = 1;
@@ -107,6 +108,19 @@ pub enum SceneOp {
         text: String,
         clip: Option<ClipRect>,
     },
+    SwashTextRun {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        baseline_y: i32,
+        color_rgb: u32,
+        font_handle: u32,
+        face: crate::fonts::SwashFace,
+        font_size: f32,
+        text: SharedString,
+        clip: Option<ClipRect>,
+    },
     Underline {
         x: i32,
         y: i32,
@@ -154,6 +168,9 @@ impl SceneOp {
                 x, y, w, h, clip, ..
             }
             | SceneOp::TextRun {
+                x, y, w, h, clip, ..
+            }
+            | SceneOp::SwashTextRun {
                 x, y, w, h, clip, ..
             }
             | SceneOp::FringeBitmap {
@@ -253,6 +270,31 @@ impl SceneOp {
                 font: font.clone(),
                 font_size: *font_size,
                 force_width: *force_width,
+                text: text.clone(),
+                clip: merge_clip(*clip),
+            }),
+            SceneOp::SwashTextRun {
+                x,
+                y,
+                w,
+                h,
+                baseline_y,
+                color_rgb,
+                font_handle,
+                face,
+                font_size,
+                text,
+                clip,
+            } => Some(SceneOp::SwashTextRun {
+                x: x + dx,
+                y: y + dy,
+                w: *w,
+                h: *h,
+                baseline_y: baseline_y + dy,
+                color_rgb: *color_rgb,
+                font_handle: *font_handle,
+                face: face.clone(),
+                font_size: *font_size,
                 text: text.clone(),
                 clip: merge_clip(*clip),
             }),
@@ -594,6 +636,54 @@ pub fn compact_fills(ops: &mut Vec<SceneOp>) -> u64 {
 }
 
 pub const MAX_GLYPH_CACHE_ENTRIES: usize = 4096;
+const MAX_SWASH_GLYPH_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct SwashGlyphCache {
+    scale_ctx: swash::scale::ScaleContext,
+    entries: HashMap<(u32, char, u32, u32, u32), Option<crate::fonts::RasterizedSwashGlyph>>,
+}
+
+impl SwashGlyphCache {
+    fn get_or_rasterize(
+        &mut self,
+        window: &mut Window,
+        font_handle: u32,
+        face: &crate::fonts::SwashFace,
+        ch: char,
+        font_size: f32,
+        scale_factor: f32,
+        color_rgb: u32,
+    ) -> Option<crate::fonts::RasterizedSwashGlyph> {
+        let key = (
+            font_handle,
+            ch,
+            font_size.to_bits(),
+            scale_factor.to_bits(),
+            color_rgb,
+        );
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        if self.entries.len() >= MAX_SWASH_GLYPH_ENTRIES {
+            for (_, val) in self.entries.drain() {
+                if let Some(img) = val.and_then(|g| g.image) {
+                    let _ = window.drop_image(img);
+                }
+            }
+        }
+        let glyph = crate::fonts::rasterize_swash_glyph(
+            &mut self.scale_ctx,
+            face,
+            ch,
+            font_size,
+            scale_factor,
+            color_rgb,
+        );
+        self.entries.insert(key, glyph.clone());
+        glyph
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GlyphRunKey {
@@ -663,6 +753,7 @@ pub struct GlyphRunCache<V = Arc<LineLayout>> {
     max_entries: usize,
     hits: u64,
     misses: u64,
+    swash: SwashGlyphCache,
 }
 
 impl<V> Default for GlyphRunCache<V> {
@@ -679,11 +770,35 @@ impl<V> GlyphRunCache<V> {
             max_entries,
             hits: 0,
             misses: 0,
+            swash: SwashGlyphCache::default(),
         }
     }
 
     pub fn stats(&self) -> (u64, u64, u64) {
         (self.hits, self.misses, self.map.len() as u64)
+    }
+}
+
+impl GlyphRunCache<Arc<LineLayout>> {
+    fn get_or_rasterize_swash(
+        &mut self,
+        window: &mut Window,
+        font_handle: u32,
+        face: &crate::fonts::SwashFace,
+        ch: char,
+        font_size: f32,
+        scale_factor: f32,
+        color_rgb: u32,
+    ) -> Option<crate::fonts::RasterizedSwashGlyph> {
+        self.swash.get_or_rasterize(
+            window,
+            font_handle,
+            face,
+            ch,
+            font_size,
+            scale_factor,
+            color_rgb,
+        )
     }
 }
 
@@ -756,6 +871,7 @@ fn op_shifted_clip(op: &SceneOp, ox: i32, oy: i32, outer_clip: Option<ClipRect>)
         SceneOp::FillRect { clip, .. }
         | SceneOp::StrokeRect { clip, .. }
         | SceneOp::TextRun { clip, .. }
+        | SceneOp::SwashTextRun { clip, .. }
         | SceneOp::Underline { clip, .. }
         | SceneOp::FringeBitmap { clip, .. }
         | SceneOp::Image { clip, .. } => *clip,
@@ -944,6 +1060,50 @@ fn paint_single_op(
                             color,
                         );
                     }
+                }
+            }
+        }
+        SceneOp::SwashTextRun {
+            x,
+            baseline_y,
+            color_rgb,
+            font_handle,
+            face,
+            font_size,
+            text,
+            ..
+        } => {
+            if text.is_empty() {
+                return;
+            }
+            let scale = window.scale_factor().max(1.0);
+            let mut pen_x = (*x + ox) as f32;
+            let base_y = (*baseline_y + oy) as f32;
+            for ch in text.chars() {
+                if let Some(glyph) = glyph_cache.get_or_rasterize_swash(
+                    window,
+                    *font_handle,
+                    face,
+                    ch,
+                    *font_size,
+                    scale,
+                    *color_rgb,
+                ) {
+                    if let Some(ref img) = glyph.image {
+                        let image_bounds = Bounds::new(
+                            point(px(pen_x + glyph.left), px(base_y - glyph.top)),
+                            size(px(glyph.width), px(glyph.height)),
+                        );
+                        let _ = window.paint_image(
+                            image_bounds,
+                            image_bounds,
+                            Corners::default(),
+                            img.clone(),
+                            0,
+                            false,
+                        );
+                    }
+                    pen_x += glyph.advance;
                 }
             }
         }

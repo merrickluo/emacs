@@ -3764,23 +3764,55 @@ pub extern "C" fn gpui_rust_commit_ops(
                     if text.is_empty() {
                         continue;
                     }
-                    let (font, font_size, force_width) = reg
-                        .as_deref()
-                        .and_then(|r| r.get_paint_font(op.font_handle, &text))
-                        .unwrap_or_else(|| (gpui::font("DejaVu Sans Mono"), 14.0, None));
-                    scene_ops.push(SceneOp::TextRun {
-                        x: op.x,
-                        y: op.y,
-                        w: op.width,
-                        h: op.height,
-                        baseline_y: op.baseline_y,
-                        color_rgb: op.color_rgb,
-                        font,
-                        font_size,
-                        force_width,
-                        text,
-                        clip,
-                    });
+                    match reg.as_deref().and_then(|r| r.get_paint_font(op.font_handle, &text)) {
+                        Some(fonts::PaintFont::Swash {
+                            font_handle,
+                            face,
+                            font_size,
+                        }) => scene_ops.push(SceneOp::SwashTextRun {
+                            x: op.x,
+                            y: op.y,
+                            w: op.width,
+                            h: op.height,
+                            baseline_y: op.baseline_y,
+                            color_rgb: op.color_rgb,
+                            font_handle,
+                            face,
+                            font_size,
+                            text: gpui::SharedString::from(text),
+                            clip,
+                        }),
+                        Some(fonts::PaintFont::Gpui {
+                            font,
+                            font_size,
+                            force_width,
+                        }) => scene_ops.push(SceneOp::TextRun {
+                            x: op.x,
+                            y: op.y,
+                            w: op.width,
+                            h: op.height,
+                            baseline_y: op.baseline_y,
+                            color_rgb: op.color_rgb,
+                            font,
+                            font_size,
+                            force_width,
+                            text,
+                            clip,
+                        }),
+                        None => scene_ops.push(SceneOp::TextRun {
+                            x: op.x,
+                            y: op.y,
+                            w: op.width,
+                            h: op.height,
+                            baseline_y: op.baseline_y,
+                            color_rgb: op.color_rgb,
+                            font: gpui::font("DejaVu Sans Mono"),
+                            font_size: 14.0,
+                            force_width: None,
+                            text,
+                            clip,
+                        }),
+                    }
                 }
                 GPUI_OP_COPY_RECT => scene_ops.push(SceneOp::CopyRect {
                     src_x: op.src_x,

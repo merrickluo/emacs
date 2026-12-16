@@ -2,7 +2,49 @@ use std::collections::HashMap;
 use std::os::raw::c_char;
 use std::sync::Arc;
 
-use gpui::{Font, FontId, FontStyle, FontWeight, TextSystem, px};
+use gpui::{Font, FontId, FontStyle, FontWeight, RenderImage, TextSystem, px};
+use swash::scale::ScaleContext;
+use swash::scale::image::Content as SwashContent;
+use swash::scale::{Render as SwashRender, Source as SwashSource, StrikeWith};
+use swash::zeno::Format as ZenoFormat;
+
+#[derive(Clone)]
+pub struct SwashFace {
+    pub data: Arc<Vec<u8>>,
+    pub face_index: u32,
+}
+
+#[derive(Clone)]
+pub enum PaintFont {
+    Gpui {
+        font: Font,
+        font_size: f32,
+        force_width: Option<f32>,
+    },
+    Swash {
+        font_handle: u32,
+        face: SwashFace,
+        font_size: f32,
+    },
+}
+
+enum FontBackend {
+    Gpui {
+        gpui_font: Font,
+        font_id: FontId,
+    },
+    Swash(SwashFace),
+}
+
+#[derive(Clone)]
+pub struct RasterizedSwashGlyph {
+    pub image: Option<Arc<RenderImage>>,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub advance: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -42,8 +84,7 @@ struct CachedCharMetric {
 }
 
 pub struct OpenedFont {
-    pub gpui_font: Font,
-    pub font_id: FontId,
+    backend: FontBackend,
     pub font_size: f32,
     pub ascent: i32,
     pub descent: i32,
@@ -58,6 +99,7 @@ pub struct FontRegistry {
     fonts: HashMap<u32, OpenedFont>,
     families: Vec<String>,
     families_loaded: bool,
+    fontdb: Option<fontdb::Database>,
 }
 
 impl Default for FontRegistry {
@@ -73,7 +115,16 @@ impl FontRegistry {
             fonts: HashMap::new(),
             families: Vec::new(),
             families_loaded: false,
+            fontdb: None,
         }
+    }
+
+    fn ensure_fontdb(&mut self) -> &fontdb::Database {
+        self.fontdb.get_or_insert_with(|| {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        })
     }
 
     pub fn ensure_families(&mut self, text_system: &Arc<TextSystem>) -> &[String] {
@@ -107,6 +158,90 @@ impl FontRegistry {
             let names = self.ensure_families(text_system);
             resolve_family_name(names, requested_family)
         };
+
+        if let Some((bytes, face_index, db_mono)) =
+            find_fontdb_face(self.ensure_fontdb(), &resolved, emacs_weight, emacs_slant)
+            && let Some(font_ref) = swash::FontRef::from_index(&bytes, face_index as usize)
+            && font_ref.charmap().map('m') == 0
+        {
+            let sw_metrics = font_ref.metrics(&[]).scale(size_px);
+            let ascent = sw_metrics.ascent.ceil().max(1.0) as i32;
+            let descent = sw_metrics.descent.abs().ceil().max(1.0) as i32;
+            let height = (ascent + descent).max(1);
+
+            let glyph_metrics = font_ref.glyph_metrics(&[]).scale(size_px);
+            let space_gid = font_ref.charmap().map(' ');
+            let space_adv = if space_gid != 0 {
+                let adv = glyph_metrics.advance_width(space_gid);
+                if adv > 0.0 {
+                    adv
+                } else {
+                    (size_px * 0.6).max(4.0)
+                }
+            } else if sw_metrics.average_width > 0.0 {
+                sw_metrics.average_width
+            } else {
+                (size_px * 0.6).max(4.0)
+            };
+
+            let is_monospace = db_mono || sw_metrics.is_monospace;
+            let space_width = space_adv.round().max(1.0) as i32;
+            let avg_width = if sw_metrics.average_width > 0.0 {
+                sw_metrics.average_width.round().max(1.0) as i32
+            } else {
+                space_width
+            };
+            let max_width = if sw_metrics.max_width > 0.0 {
+                (sw_metrics.max_width.round() as i32).max(space_width)
+            } else {
+                space_width
+            };
+            let underline_position = if sw_metrics.underline_offset != 0.0 {
+                (sw_metrics.underline_offset.abs().round() as i32).max(1)
+            } else {
+                (descent / 2).max(1)
+            };
+            let underline_thickness = if sw_metrics.stroke_size > 0.0 {
+                (sw_metrics.stroke_size.round() as i32).max(1)
+            } else {
+                1
+            };
+
+            let handle = self.next_handle;
+            self.next_handle = self.next_handle.wrapping_add(1).max(1);
+            let opened = OpenedFont {
+                backend: FontBackend::Swash(SwashFace {
+                    data: Arc::new(bytes),
+                    face_index,
+                }),
+                font_size: size_px,
+                ascent,
+                descent,
+                space_width,
+                is_monospace,
+                ascii_cache: [None; 128],
+                extra_cache: HashMap::new(),
+            };
+            self.fonts.insert(handle, opened);
+
+            let mut out = GpuiFontMetrics {
+                font_handle: handle,
+                ascent,
+                descent,
+                height,
+                space_width,
+                average_width: avg_width,
+                min_width: space_width,
+                max_width,
+                underline_position,
+                underline_thickness,
+                is_monospace: u8::from(is_monospace),
+                _pad: [0; 3],
+                resolved_family: [0; 128],
+            };
+            write_cstr_buf(&mut out.resolved_family, &resolved);
+            return Some(out);
+        }
 
         let mut gpui_font = gpui::font(resolved.clone());
         gpui_font.weight = map_emacs_weight(emacs_weight);
@@ -162,8 +297,7 @@ impl FontRegistry {
         self.next_handle = self.next_handle.wrapping_add(1).max(1);
 
         let opened = OpenedFont {
-            gpui_font,
-            font_id,
+            backend: FontBackend::Gpui { gpui_font, font_id },
             font_size: size_px,
             ascent,
             descent,
@@ -197,10 +331,20 @@ impl FontRegistry {
         self.fonts.remove(&handle);
     }
 
-    pub fn get_paint_font(&self, handle: u32, text: &str) -> Option<(Font, f32, Option<f32>)> {
+    pub fn get_paint_font(&self, handle: u32, text: &str) -> Option<PaintFont> {
         let f = self.fonts.get(&handle)?;
-        let force_width = force_width_for_text(f.is_monospace, f.space_width, text);
-        Some((f.gpui_font.clone(), f.font_size, force_width))
+        match &f.backend {
+            FontBackend::Gpui { gpui_font, .. } => Some(PaintFont::Gpui {
+                font: gpui_font.clone(),
+                font_size: f.font_size,
+                force_width: force_width_for_text(f.is_monospace, f.space_width, text),
+            }),
+            FontBackend::Swash(face) => Some(PaintFont::Swash {
+                font_handle: handle,
+                face: face.clone(),
+                font_size: f.font_size,
+            }),
+        }
     }
 
     pub fn has_char(&mut self, text_system: &Arc<TextSystem>, handle: u32, codepoint: u32) -> bool {
@@ -311,36 +455,210 @@ fn compute_char_metric(
     let ch = char::from_u32(codepoint)?;
     let sz = px(font.font_size);
 
-    if ch == ' ' {
-        return Some(CachedCharMetric {
-            width: font.space_width,
-            lbearing: 0,
-            rbearing: font.space_width,
-            ascent: font.ascent,
-            descent: font.descent,
-        });
+    match &font.backend {
+        FontBackend::Gpui { font_id, .. } => {
+            if ch == ' ' {
+                return Some(CachedCharMetric {
+                    width: font.space_width,
+                    lbearing: 0,
+                    rbearing: font.space_width,
+                    ascent: font.ascent,
+                    descent: font.descent,
+                });
+            }
+
+            let adv = match text_system.advance(*font_id, sz, ch) {
+                Ok(size) => f32::from(size.width),
+                Err(_) => return None,
+            };
+
+            let width = if font.is_monospace && adv <= (font.space_width as f32) * 1.15 {
+                font.space_width
+            } else if adv <= 0.0 {
+                0
+            } else {
+                adv.round().max(1.0) as i32
+            };
+
+            Some(CachedCharMetric {
+                width,
+                lbearing: 0,
+                rbearing: width,
+                ascent: font.ascent,
+                descent: font.descent,
+            })
+        }
+        FontBackend::Swash(face) => {
+            let font_ref = swash::FontRef::from_index(&face.data, face.face_index as usize)?;
+            let glyph_id = font_ref.charmap().map(ch);
+            if glyph_id == 0 {
+                return None;
+            }
+            let adv = font_ref
+                .glyph_metrics(&[])
+                .scale(font.font_size)
+                .advance_width(glyph_id);
+            let width = if adv <= 0.0 {
+                font.space_width
+            } else {
+                adv.round().max(1.0) as i32
+            };
+            Some(CachedCharMetric {
+                width,
+                lbearing: 0,
+                rbearing: width,
+                ascent: font.ascent,
+                descent: font.descent,
+            })
+        }
+    }
+}
+
+pub fn bgra_from_swash_mask(alpha_mask: &[u8], color_rgb: u32) -> Vec<u8> {
+    let r = ((color_rgb >> 16) & 0xff) as u8;
+    let g = ((color_rgb >> 8) & 0xff) as u8;
+    let b = (color_rgb & 0xff) as u8;
+    let mut bgra = Vec::with_capacity(alpha_mask.len() * 4);
+    for &a in alpha_mask {
+        bgra.extend_from_slice(&[b, g, r, a]);
+    }
+    bgra
+}
+
+pub fn bgra_from_swash_color(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    bgra
+}
+
+pub fn rasterize_swash_glyph(
+    scale_ctx: &mut ScaleContext,
+    face: &SwashFace,
+    ch: char,
+    font_size: f32,
+    scale_factor: f32,
+    color_rgb: u32,
+) -> Option<RasterizedSwashGlyph> {
+    let font_ref = swash::FontRef::from_index(&face.data, face.face_index as usize)?;
+    let glyph_id = font_ref.charmap().map(ch);
+    if glyph_id == 0 {
+        return None;
     }
 
-    let adv = match text_system.advance(font.font_id, sz, ch) {
-        Ok(size) => f32::from(size.width),
-        Err(_) => return None,
+    let adv = font_ref
+        .glyph_metrics(&[])
+        .scale(font_size)
+        .advance_width(glyph_id);
+    let advance = if adv <= 0.0 { font_size * 0.6 } else { adv };
+
+    let safe_scale = scale_factor.max(1.0);
+    let mut scaler = scale_ctx
+        .builder(font_ref)
+        .size(font_size * safe_scale)
+        .hint(true)
+        .build();
+
+    let rendered = SwashRender::new(&[
+        SwashSource::ColorOutline(0),
+        SwashSource::ColorBitmap(StrikeWith::BestFit),
+        SwashSource::Bitmap(StrikeWith::ExactSize),
+        SwashSource::Outline,
+    ])
+    .format(ZenoFormat::Alpha)
+    .render(&mut scaler, glyph_id);
+
+    let Some(img_data) = rendered else {
+        return Some(RasterizedSwashGlyph {
+            image: None,
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+            advance,
+        });
     };
 
-    let width = if font.is_monospace && adv <= (font.space_width as f32) * 1.15 {
-        font.space_width
-    } else if adv <= 0.0 {
-        0
+    let pw = img_data.placement.width;
+    let ph = img_data.placement.height;
+    let image = if pw > 0 && ph > 0 {
+        let bgra = match img_data.content {
+            SwashContent::Color | SwashContent::SubpixelMask => {
+                bgra_from_swash_color(&img_data.data)
+            }
+            SwashContent::Mask => bgra_from_swash_mask(&img_data.data, color_rgb),
+        };
+        image::RgbaImage::from_raw(pw, ph, bgra)
+            .map(image::Frame::new)
+            .map(|frame| Arc::new(RenderImage::new(vec![frame])))
     } else {
-        adv.round().max(1.0) as i32
+        None
     };
 
-    Some(CachedCharMetric {
-        width,
-        lbearing: 0,
-        rbearing: width,
-        ascent: font.ascent,
-        descent: font.descent,
+    Some(RasterizedSwashGlyph {
+        image,
+        left: img_data.placement.left as f32 / safe_scale,
+        top: img_data.placement.top as f32 / safe_scale,
+        width: pw as f32 / safe_scale,
+        height: ph as f32 / safe_scale,
+        advance,
     })
+}
+
+fn map_emacs_weight_u16(weight: i32) -> u16 {
+    if weight <= 0 {
+        400
+    } else if weight <= 20 {
+        100
+    } else if weight <= 45 {
+        200
+    } else if weight <= 65 {
+        300
+    } else if weight <= 90 {
+        400
+    } else if weight <= 140 {
+        500
+    } else if weight <= 190 {
+        600
+    } else if weight <= 202 {
+        700
+    } else if weight <= 208 {
+        800
+    } else {
+        900
+    }
+}
+
+fn find_fontdb_face(
+    db: &fontdb::Database,
+    family: &str,
+    emacs_weight: i32,
+    emacs_slant: i32,
+) -> Option<(Vec<u8>, u32, bool)> {
+    let target_style = match map_emacs_slant(emacs_slant) {
+        FontStyle::Italic => fontdb::Style::Italic,
+        FontStyle::Oblique => fontdb::Style::Oblique,
+        _ => fontdb::Style::Normal,
+    };
+    let target_weight = map_emacs_weight_u16(emacs_weight);
+
+    let best = db
+        .faces()
+        .filter(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(family))
+        })
+        .min_by_key(|face| {
+            let style_mismatch = if face.style == target_style { 0u8 } else { 1u8 };
+            let weight_diff = face.weight.0.abs_diff(target_weight);
+            (style_mismatch, weight_diff, face.index)
+        })?;
+
+    let mono = best.monospaced;
+    let id = best.id;
+    db.with_face_data(id, |data, index| (data.to_vec(), index, mono))
 }
 
 pub fn force_width_for_text(is_monospace: bool, space_width: i32, text: &str) -> Option<f32> {
@@ -530,5 +848,26 @@ mod tests {
         assert_eq!(force_width_for_text(true, 8, "每月定投"), None);
         assert_eq!(force_width_for_text(true, 8, "a每b"), None);
         assert_eq!(force_width_for_text(false, 8, "hello"), None);
+    }
+
+    #[test]
+    fn encodes_swash_masks_and_color_pixels_as_bgra() {
+        assert_eq!(
+            bgra_from_swash_mask(&[0, 128, 255], 0x112233),
+            vec![0x33, 0x22, 0x11, 0, 0x33, 0x22, 0x11, 128, 0x33, 0x22, 0x11, 255]
+        );
+        assert_eq!(
+            bgra_from_swash_color(&[10, 20, 30, 200]),
+            vec![30, 20, 10, 200]
+        );
+    }
+
+    #[test]
+    fn maps_emacs_weights_to_css_numeric_weights() {
+        assert_eq!(map_emacs_weight_u16(0), 400);
+        assert_eq!(map_emacs_weight_u16(20), 100);
+        assert_eq!(map_emacs_weight_u16(80), 400);
+        assert_eq!(map_emacs_weight_u16(100), 500);
+        assert_eq!(map_emacs_weight_u16(200), 700);
     }
 }
