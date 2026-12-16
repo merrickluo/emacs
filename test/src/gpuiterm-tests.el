@@ -270,4 +270,22 @@
         (when (frame-live-p f2)
           (delete-frame f2))))))
 
+(ert-deftest gpuiterm-tests-font-metrics-and-text-rendering ()
+  "Font info pixel sizes match logical cell metrics and antialiasing toggles."
+  (skip-unless (eq (window-system) 'gpui))
+  (redisplay t)
+  (let ((info (font-info (face-font 'default))))
+    (should info)
+    (should (= (window-font-width) (frame-char-width)))
+    (should (= (aref info 11) (frame-char-width)))
+    (should (>= (window-max-chars-per-line) (- (window-body-width) 4)))
+    (with-temp-buffer
+      (insert "abc")
+      (set-window-buffer (selected-window) (current-buffer))
+      (redisplay t)
+      (let ((fobj (font-at 1)))
+        (should fobj)
+        (should (= (aref info 2) (font-get fobj :size))))))
+  (should (eq (gpui-set-text-rendering-mode 'grayscale) 'grayscale)))
+
 ;;; gpuiterm-tests.el ends here

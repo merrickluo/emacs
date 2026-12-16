@@ -314,11 +314,19 @@ gpuifont_open (struct frame *f, Lisp_Object font_entity, int pixel_size)
 
   const char *resolved
     = metrics.resolved_family[0] ? metrics.resolved_family : family_str;
+  ASET (font_object, FONT_FAMILY_INDEX, intern (resolved));
+  ASET (font_object, FONT_SPACING_INDEX,
+	make_fixnum (metrics.is_monospace
+		     ? FONT_SPACING_MONO
+		     : FONT_SPACING_PROPORTIONAL));
+
+  Lisp_Object xlfd = Ffont_xlfd_name (font_object, Qnil, Qt);
   char name_buf[192];
-  snprintf (name_buf, sizeof name_buf, "%s-%d", resolved, pixel_size);
-  Lisp_Object lname = build_string (name_buf);
-  font->props[FONT_NAME_INDEX] = lname;
-  font->props[FONT_FULLNAME_INDEX] = lname;
+  snprintf (name_buf, sizeof name_buf, "%s:pixelsize=%d",
+	    resolved, pixel_size);
+  Lisp_Object fullname = build_string (name_buf);
+  font->props[FONT_NAME_INDEX] = STRINGP (xlfd) ? xlfd : fullname;
+  font->props[FONT_FULLNAME_INDEX] = fullname;
   ((void) f);
 
   return font_object;

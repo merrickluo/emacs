@@ -332,6 +332,7 @@ extern int32_t gpui_rust_show_dialog (uint64_t window_id,
                                       const char *message,
                                       const struct gpui_menu_item *buttons,
                                       size_t count);
+extern void gpui_rust_set_text_rendering_mode (uint32_t mode);
 extern bool gpui_rust_get_frame_stats (struct gpui_frame_stats *out);
 
 #ifdef __cplusplus

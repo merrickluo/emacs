@@ -572,6 +572,7 @@ enum GpuiCommand {
         buttons: Vec<PopupMenuItem>,
         reply: ModalReply,
     },
+    SetTextRenderingMode(u32),
     Shutdown,
 }
 
@@ -2991,6 +2992,17 @@ async fn handle_commands(
                     cx.notify();
                 });
             }
+            GpuiCommand::SetTextRenderingMode(mode) => {
+                let trm = match mode {
+                    1 => gpui::TextRenderingMode::Subpixel,
+                    2 => gpui::TextRenderingMode::Grayscale,
+                    _ => gpui::TextRenderingMode::PlatformDefault,
+                };
+                let _ = cx.update(|cx| {
+                    cx.set_text_rendering_mode(trm);
+                    cx.refresh_windows();
+                });
+            }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |view, window, _| {
@@ -3046,6 +3058,7 @@ pub extern "C" fn gpui_rust_run_app() {
         .with_quit_mode(QuitMode::Explicit)
         .run(|cx: &mut App| {
             let _ = rt.text_system.set(cx.text_system().clone());
+            cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
             refresh_monitors(cx);
 
             let cmd_rx = rt.cmd_rx.lock().ok().and_then(|mut guard| guard.take());
@@ -3068,6 +3081,15 @@ pub extern "C" fn gpui_rust_run_app() {
         *exited = true;
         cvar.notify_all();
     }
+}
+
+/// Set GPUI's global text rendering mode (0=default, 1=subpixel, 2=grayscale).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_text_rendering_mode(mode: u32) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetTextRenderingMode(mode));
 }
 
 /// Block up to `timeout_ms` waiting for GPUI's `Application::run` loop to start.

@@ -702,8 +702,10 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  if (!f || ev.delta_x <= 0.0)
 	    break;
 	  FRAME_OUTPUT_DATA (f)->scale_factor = ev.delta_x;
-	  dpyinfo->resx = 96.0 * ev.delta_x;
-	  dpyinfo->resy = 96.0 * ev.delta_x;
+	  /* Keep display DPI at logical 96 DPI (matching PGTK on Wayland):
+	     GPUI coordinates and font pixel sizes are logical pixels scaled by
+	     GPUI on the GPU, so scaling dpyinfo->res{x,y} here would
+	     double-scale fonts opened after SCALE_CHANGED.  */
 	  SET_FRAME_GARBAGED (f);
 	  break;
 

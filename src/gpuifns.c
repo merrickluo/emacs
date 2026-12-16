@@ -1591,6 +1591,31 @@ See `frame-restack' for details.  */)
   return Qt;
 }
 
+DEFUN ("gpui-set-text-rendering-mode", Fgpui_set_text_rendering_mode,
+       Sgpui_set_text_rendering_mode, 1, 1, 0,
+       doc: /* Set GPUI text antialiasing mode to MODE.
+MODE should be `grayscale' (default), `subpixel', or `default'.  */)
+  (Lisp_Object mode)
+{
+  uint32_t code = 0;
+  Lisp_Object ret = mode;
+
+  if (EQ (mode, Qgrayscale))
+    code = 2;
+  else if (EQ (mode, Qsubpixel))
+    code = 1;
+  else if (EQ (mode, Qdefault) || NILP (mode))
+    {
+      code = 0;
+      ret = Qdefault;
+    }
+  else
+    error ("Invalid GPUI text rendering mode; expected grayscale, subpixel, or default");
+
+  gpui_rust_set_text_rendering_mode (code);
+  return ret;
+}
+
 DEFUN ("gpui-frame-stats", Fgpui_frame_stats, Sgpui_frame_stats, 0, 0, 0,
        doc: /* Return GPUI renderer and glyph-cache statistics as an alist.  */)
   (void)
@@ -1694,6 +1719,8 @@ syms_of_gpuifns (void)
   DEFSYM (Qglyph_cache_hits, "glyph-cache-hits");
   DEFSYM (Qglyph_cache_misses, "glyph-cache-misses");
   DEFSYM (Qglyph_cache_entries, "glyph-cache-entries");
+  DEFSYM (Qgrayscale, "grayscale");
+  DEFSYM (Qsubpixel, "subpixel");
 
   defsubr (&Sx_open_connection);
   defsubr (&Sx_close_connection);
@@ -1722,6 +1749,7 @@ syms_of_gpuifns (void)
   defsubr (&Sgpui_mouse_absolute_pixel_position);
   defsubr (&Sgpui_set_mouse_absolute_pixel_position);
   defsubr (&Sgpui_frame_restack);
+  defsubr (&Sgpui_set_text_rendering_mode);
   defsubr (&Sgpui_frame_stats);
 
   tip_frame = Qnil;
