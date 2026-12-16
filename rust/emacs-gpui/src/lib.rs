@@ -44,6 +44,12 @@ pub const GPUI_EVENT_PREEDIT: u32 = 11;
 pub const GPUI_EVENT_TEXT_COMMIT: u32 = 12;
 pub const GPUI_EVENT_APPEARANCE: u32 = 14;
 pub const GPUI_EVENT_DROP_FILES: u32 = 15;
+pub const GPUI_EVENT_SCROLL_BAR: u32 = 16;
+
+pub const GPUI_SB_ABOVE_BEFORE: u8 = 0;
+pub const GPUI_SB_BELOW_AFTER: u8 = 1;
+pub const GPUI_SB_HANDLE: u8 = 2;
+pub const GPUI_SB_END_SCROLL: u8 = 3;
 
 pub const GPUI_CURSOR_DEFAULT: u32 = 0;
 pub const GPUI_CURSOR_TEXT: u32 = 1;
@@ -147,6 +153,142 @@ pub struct GpuiWindowConfig {
     pub _pad: [u8; 2],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuiScrollBarSpec {
+    pub bar_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub whole: i32,
+    pub portion: i32,
+    pub position: i32,
+    pub fg_rgb: u32,
+    pub bg_rgb: u32,
+    pub horizontal: u8,
+    pub _pad: [u8; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScrollBarState {
+    bar_id: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    whole: i32,
+    portion: i32,
+    position: i32,
+    fg_rgb: u32,
+    bg_rgb: u32,
+    horizontal: bool,
+}
+
+impl From<GpuiScrollBarSpec> for ScrollBarState {
+    fn from(s: GpuiScrollBarSpec) -> Self {
+        Self {
+            bar_id: s.bar_id,
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
+            whole: s.whole,
+            portion: s.portion,
+            position: s.position,
+            fg_rgb: s.fg_rgb,
+            bg_rgb: s.bg_rgb,
+            horizontal: s.horizontal != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollBarHit {
+    AboveOrBefore,
+    BelowOrAfter,
+    Thumb { grab_offset: i32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveScrollDrag {
+    target_window_id: u64,
+    bar_id: u32,
+    grab_offset: i32,
+}
+
+fn compute_scroll_bar_thumb(bar: &ScrollBarState) -> (i32, i32) {
+    let track_len = if bar.horizontal { bar.width } else { bar.height }.max(1);
+    if bar.whole <= 0 || bar.portion >= bar.whole {
+        return (0, track_len);
+    }
+    let raw_len = ((i64::from(track_len) * i64::from(bar.portion.max(0)) + i64::from(bar.whole / 2))
+        / i64::from(bar.whole)) as i32;
+    let thumb_len = raw_len.clamp(20.min(track_len), track_len);
+    let max_travel = (track_len - thumb_len).max(0);
+    let scrollable = (bar.whole - bar.portion).max(0);
+    let offset = if scrollable > 0 && max_travel > 0 {
+        let clamped_pos = bar.position.clamp(0, scrollable);
+        ((i64::from(clamped_pos) * i64::from(max_travel) + i64::from(scrollable / 2))
+            / i64::from(scrollable)) as i32
+    } else {
+        0
+    };
+    (offset.clamp(0, max_travel), thumb_len)
+}
+
+fn hit_test_scroll_bar(bar: &ScrollBarState, px_x: i32, px_y: i32) -> Option<ScrollBarHit> {
+    if bar.width <= 0
+        || bar.height <= 0
+        || px_x < bar.x
+        || px_x >= bar.x + bar.width
+        || px_y < bar.y
+        || px_y >= bar.y + bar.height
+    {
+        return None;
+    }
+    let axis = if bar.horizontal {
+        px_x - bar.x
+    } else {
+        px_y - bar.y
+    };
+    let (thumb_off, thumb_len) = compute_scroll_bar_thumb(bar);
+    if axis < thumb_off {
+        Some(ScrollBarHit::AboveOrBefore)
+    } else if axis >= thumb_off + thumb_len {
+        Some(ScrollBarHit::BelowOrAfter)
+    } else {
+        Some(ScrollBarHit::Thumb {
+            grab_offset: axis - thumb_off,
+        })
+    }
+}
+
+fn scroll_bar_drag_position(
+    bar: &ScrollBarState,
+    pointer_axis_in_target: i32,
+    grab_offset: i32,
+) -> (i32, i32) {
+    let track_origin = if bar.horizontal { bar.x } else { bar.y };
+    let track_len = if bar.horizontal { bar.width } else { bar.height }.max(1);
+    let (_, thumb_len) = compute_scroll_bar_thumb(bar);
+    let max_travel = (track_len - thumb_len).max(0);
+    let scrollable = (bar.whole - bar.portion).max(0);
+    let axis_off = (pointer_axis_in_target - track_origin - grab_offset).clamp(0, max_travel);
+    let new_pos = if max_travel > 0 && scrollable > 0 {
+        ((i64::from(axis_off) * i64::from(scrollable) + i64::from(max_travel / 2))
+            / i64::from(max_travel)) as i32
+    } else {
+        0
+    };
+    let denom = if bar.horizontal {
+        scrollable.max(1)
+    } else {
+        bar.whole.max(1)
+    };
+    (new_pos, denom)
+}
+
 #[derive(Clone)]
 struct ChildFrameState {
     window_id: u64,
@@ -161,6 +303,7 @@ struct ChildFrameState {
     z_group: i8,
     cursor_style: CursorStyle,
     scene: WindowScene,
+    scroll_bars: Vec<ScrollBarState>,
 }
 
 enum GpuiCommand {
@@ -263,6 +406,10 @@ enum GpuiCommand {
     ClipboardRead {
         primary: bool,
         reply: Arc<(Mutex<Option<Option<String>>>, Condvar)>,
+    },
+    SetScrollBars {
+        window_id: u64,
+        bars: Vec<ScrollBarState>,
     },
     Shutdown,
 }
@@ -639,6 +786,9 @@ struct EmacsWindowView {
     focus_handle: FocusHandle,
     scene: WindowScene,
     child_frames: Vec<ChildFrameState>,
+    scroll_bars: Vec<ScrollBarState>,
+    hovered_scroll_bar: Option<u32>,
+    active_scroll_drag: Option<ActiveScrollDrag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -669,6 +819,111 @@ impl EmacsWindowView {
 
     fn sort_children(&mut self) {
         self.child_frames.sort_by_key(|c| c.z_group);
+    }
+
+    fn scroll_bars_for(&self, target_window_id: u64) -> &[ScrollBarState] {
+        if target_window_id == self.window_id {
+            &self.scroll_bars
+        } else {
+            self.child_frames
+                .iter()
+                .find(|c| c.window_id == target_window_id)
+                .map(|c| c.scroll_bars.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    fn frame_origin(&self, target_window_id: u64) -> (i32, i32) {
+        if target_window_id == self.window_id {
+            (0, 0)
+        } else {
+            self.child_frames
+                .iter()
+                .find(|c| c.window_id == target_window_id)
+                .map(|c| (c.x, c.y))
+                .unwrap_or((0, 0))
+        }
+    }
+
+    fn handle_scroll_bar_mouse_up(
+        &mut self,
+        button: MouseButton,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if button != MouseButton::Left {
+            return false;
+        }
+        let Some(drag) = self.active_scroll_drag.take() else {
+            return false;
+        };
+        let horizontal = self
+            .scroll_bars_for(drag.target_window_id)
+            .iter()
+            .find(|b| b.bar_id == drag.bar_id)
+            .is_some_and(|b| b.horizontal);
+        cx.notify();
+        push_event(GpuiEvent {
+            kind: GPUI_EVENT_SCROLL_BAR,
+            code: drag.bar_id,
+            modifiers: u32::from(GPUI_SB_END_SCROLL),
+            focused: u8::from(horizontal),
+            window_id: drag.target_window_id,
+            ..Default::default()
+        });
+        true
+    }
+}
+
+fn paint_scroll_bars(
+    bars: &[ScrollBarState],
+    ox: i32,
+    oy: i32,
+    hovered_id: Option<u32>,
+    dragging_id: Option<u32>,
+    window: &mut Window,
+) {
+    for bar in bars {
+        if bar.width <= 0 || bar.height <= 0 {
+            continue;
+        }
+        let track_bounds = Bounds::new(
+            point(px((bar.x + ox) as f32), px((bar.y + oy) as f32)),
+            size(px(bar.width as f32), px(bar.height as f32)),
+        );
+        window.paint_quad(fill(track_bounds, rgb(bar.bg_rgb)));
+
+        let (thumb_off, thumb_len) = compute_scroll_bar_thumb(bar);
+        let pad = 2;
+        let thumb_bounds = if bar.horizontal {
+            let h = (bar.height - pad * 2).max(2);
+            Bounds::new(
+                point(
+                    px((bar.x + ox + thumb_off) as f32),
+                    px((bar.y + oy + pad) as f32),
+                ),
+                size(px(thumb_len as f32), px(h as f32)),
+            )
+        } else {
+            let w = (bar.width - pad * 2).max(2);
+            Bounds::new(
+                point(
+                    px((bar.x + ox + pad) as f32),
+                    px((bar.y + oy + thumb_off) as f32),
+                ),
+                size(px(w as f32), px(thumb_len as f32)),
+            )
+        };
+        let active = dragging_id == Some(bar.bar_id) || hovered_id == Some(bar.bar_id);
+        let mut color = gpui::Hsla::from(rgb(bar.fg_rgb));
+        color.a = if active { 0.72 } else { 0.42 };
+        window.paint_quad(quad(
+            thumb_bounds,
+            Corners::all(px(3.0)),
+            color,
+            Edges::default(),
+            transparent_black(),
+            BorderStyle::Solid,
+        ));
     }
 }
 
@@ -821,6 +1076,9 @@ impl Render for EmacsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = self.window_id;
         let ops = self.scene.ops.clone();
+        let top_scroll_bars = self.scroll_bars.clone();
+        let hovered_sb = self.hovered_scroll_bar;
+        let dragging_sb = self.active_scroll_drag.map(|d| d.bar_id);
         let child_snapshots: Vec<(
             i32,
             i32,
@@ -830,6 +1088,7 @@ impl Render for EmacsWindowView {
             u32,
             i32,
             std::rc::Rc<Vec<SceneOp>>,
+            Vec<ScrollBarState>,
         )> = self
             .child_frames
             .iter()
@@ -844,6 +1103,7 @@ impl Render for EmacsWindowView {
                     c.border_rgb,
                     c.border_width,
                     c.scene.ops.clone(),
+                    c.scroll_bars.clone(),
                 )
             })
             .collect();
@@ -880,7 +1140,15 @@ impl Render for EmacsWindowView {
                             cx,
                         );
                         paint_scene_offset(&ops, 0, 0, None, window);
-                        for (cx_pos, cy_pos, cw, ch, cbg, cborder_rgb, cborder_w, cops) in
+                        paint_scroll_bars(
+                            &top_scroll_bars,
+                            0,
+                            0,
+                            hovered_sb,
+                            dragging_sb,
+                            window,
+                        );
+                        for (cx_pos, cy_pos, cw, ch, cbg, cborder_rgb, cborder_w, cops, csbs) in
                             &child_snapshots
                         {
                             let child_bounds = Bounds::new(
@@ -898,6 +1166,14 @@ impl Render for EmacsWindowView {
                                     w: *cw,
                                     h: *ch,
                                 }),
+                                window,
+                            );
+                            paint_scroll_bars(
+                                csbs,
+                                *cx_pos,
+                                *cy_pos,
+                                hovered_sb,
+                                dragging_sb,
                                 window,
                             );
                             if *cborder_w > 0 {
@@ -934,6 +1210,64 @@ impl Render for EmacsWindowView {
                     window.focus(&this.focus_handle, cx);
                 }
                 let (target_id, x, y, _) = this.hit_test(event.position);
+                if event.button == MouseButton::Left
+                    && let Some((bar_id, horiz, part, px_x, px_y, grab_offset)) = this
+                        .scroll_bars_for(target_id)
+                        .iter()
+                        .find_map(|bar| {
+                            hit_test_scroll_bar(bar, x, y).map(|hit| match hit {
+                                ScrollBarHit::Thumb { grab_offset } => {
+                                    let axis = if bar.horizontal { x } else { y };
+                                    let (new_pos, denom) =
+                                        scroll_bar_drag_position(bar, axis, grab_offset);
+                                    (
+                                        bar.bar_id,
+                                        bar.horizontal,
+                                        GPUI_SB_HANDLE,
+                                        new_pos,
+                                        denom,
+                                        Some(grab_offset),
+                                    )
+                                }
+                                ScrollBarHit::AboveOrBefore => (
+                                    bar.bar_id,
+                                    bar.horizontal,
+                                    GPUI_SB_ABOVE_BEFORE,
+                                    0,
+                                    0,
+                                    None,
+                                ),
+                                ScrollBarHit::BelowOrAfter => (
+                                    bar.bar_id,
+                                    bar.horizontal,
+                                    GPUI_SB_BELOW_AFTER,
+                                    0,
+                                    0,
+                                    None,
+                                ),
+                            })
+                        })
+                {
+                    if let Some(grab_offset) = grab_offset {
+                        this.active_scroll_drag = Some(ActiveScrollDrag {
+                            target_window_id: target_id,
+                            bar_id,
+                            grab_offset,
+                        });
+                        cx.notify();
+                    }
+                    push_event(GpuiEvent {
+                        kind: GPUI_EVENT_SCROLL_BAR,
+                        code: bar_id,
+                        modifiers: u32::from(part),
+                        focused: u8::from(horiz),
+                        window_id: target_id,
+                        width: px_x,
+                        height: px_y,
+                        ..Default::default()
+                    });
+                    return;
+                }
                 push_mouse_button_event(
                     target_id,
                     event.button,
@@ -947,9 +1281,47 @@ impl Render for EmacsWindowView {
                 if cx.has_active_drag() {
                     return;
                 }
+                if let Some(drag) = this.active_scroll_drag {
+                    let (ox, oy) = this.frame_origin(drag.target_window_id);
+                    let lx = f32::from(event.position.x).round() as i32 - ox;
+                    let ly = f32::from(event.position.y).round() as i32 - oy;
+                    if let Some(bar) = this
+                        .scroll_bars_for(drag.target_window_id)
+                        .iter()
+                        .find(|b| b.bar_id == drag.bar_id)
+                    {
+                        let axis = if bar.horizontal { lx } else { ly };
+                        let (new_pos, denom) =
+                            scroll_bar_drag_position(bar, axis, drag.grab_offset);
+                        push_event(GpuiEvent {
+                            kind: GPUI_EVENT_SCROLL_BAR,
+                            code: bar.bar_id,
+                            modifiers: u32::from(GPUI_SB_HANDLE),
+                            focused: u8::from(bar.horizontal),
+                            window_id: drag.target_window_id,
+                            width: new_pos,
+                            height: denom,
+                            ..Default::default()
+                        });
+                    }
+                    return;
+                }
                 let (target_id, x, y, child_cursor) = this.hit_test(event.position);
-                if child_cursor != this.hovered_child_cursor {
-                    this.hovered_child_cursor = child_cursor;
+                let hovered_sb = this
+                    .scroll_bars_for(target_id)
+                    .iter()
+                    .find(|bar| hit_test_scroll_bar(bar, x, y).is_some())
+                    .map(|bar| bar.bar_id);
+                let effective_child_cursor = if hovered_sb.is_some() {
+                    Some(CursorStyle::Arrow)
+                } else {
+                    child_cursor
+                };
+                if effective_child_cursor != this.hovered_child_cursor
+                    || hovered_sb != this.hovered_scroll_bar
+                {
+                    this.hovered_child_cursor = effective_child_cursor;
+                    this.hovered_scroll_bar = hovered_sb;
                     cx.notify();
                 }
                 push_event(GpuiEvent {
@@ -1031,7 +1403,10 @@ impl Render for EmacsWindowView {
         ] {
             root = root.on_mouse_up(
                 button,
-                cx.listener(move |this, event: &MouseUpEvent, _window, _cx| {
+                cx.listener(move |this, event: &MouseUpEvent, _window, cx| {
+                    if this.handle_scroll_bar_mouse_up(event.button, cx) {
+                        return;
+                    }
                     let (target_id, x, y, _) = this.hit_test(event.position);
                     push_mouse_button_event(
                         target_id,
@@ -1047,7 +1422,10 @@ impl Render for EmacsWindowView {
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             root = root.on_mouse_up_out(
                 button,
-                cx.listener(move |this, event: &MouseUpEvent, _window, _cx| {
+                cx.listener(move |this, event: &MouseUpEvent, _window, cx| {
+                    if this.handle_scroll_bar_mouse_up(event.button, cx) {
+                        return;
+                    }
                     let (target_id, x, y, _) = this.hit_test(event.position);
                     push_mouse_button_event(
                         target_id,
@@ -1244,6 +1622,7 @@ async fn handle_commands(
                                 z_group,
                                 cursor_style: CursorStyle::Arrow,
                                 scene: WindowScene::default(),
+                                scroll_bars: Vec::new(),
                             });
                             view.sort_children();
                             cx.notify();
@@ -1400,6 +1779,9 @@ async fn handle_commands(
                                     focus_handle,
                                     scene: WindowScene::default(),
                                     child_frames: Vec::new(),
+                                    scroll_bars: Vec::new(),
+                                    hovered_scroll_bar: None,
+                                    active_scroll_drag: None,
                                     _subscriptions: vec![bounds_sub, active_sub, appearance_sub],
                                 }
                             })
@@ -1839,6 +2221,28 @@ async fn handle_commands(
                     cvar.notify_all();
                 }
             }
+            GpuiCommand::SetScrollBars { window_id, bars } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if view.scroll_bars != bars {
+                            view.scroll_bars = bars;
+                            cx.notify();
+                        }
+                    });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                            && child.scroll_bars != bars
+                        {
+                            child.scroll_bars = bars;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |_, window, _| {
@@ -2163,6 +2567,26 @@ pub extern "C" fn gpui_rust_is_dark_appearance() -> bool {
     runtime()
         .map(|rt| rt.is_dark.load(Ordering::Relaxed))
         .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_scroll_bars(
+    window_id: u64,
+    bars: *const GpuiScrollBarSpec,
+    count: usize,
+) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let parsed = if bars.is_null() || count == 0 {
+        Vec::new()
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(bars, count) };
+        slice.iter().copied().map(ScrollBarState::from).collect()
+    };
+    let _ = rt
+        .cmd_tx
+        .send_blocking(GpuiCommand::SetScrollBars { window_id, bars: parsed });
 }
 
 #[unsafe(no_mangle)]
@@ -2951,6 +3375,7 @@ mod tests {
                 z_group: 1,
                 cursor_style: CursorStyle::PointingHand,
                 scene: WindowScene::default(),
+                scroll_bars: Vec::new(),
             },
             ChildFrameState {
                 window_id: 11,
@@ -2965,6 +3390,7 @@ mod tests {
                 z_group: -1,
                 cursor_style: CursorStyle::IBeam,
                 scene: WindowScene::default(),
+                scroll_bars: Vec::new(),
             },
             ChildFrameState {
                 window_id: 12,
@@ -2979,6 +3405,7 @@ mod tests {
                 z_group: 1,
                 cursor_style: CursorStyle::Arrow,
                 scene: WindowScene::default(),
+                scroll_bars: Vec::new(),
             },
         ];
         children.sort_by_key(|c| c.z_group);
@@ -3048,5 +3475,54 @@ mod tests {
             encode_drop_paths(&paths).as_deref(),
             Some("/tmp/hello.txt\0/tmp/world 世界.el")
         );
+    }
+
+    #[test]
+    fn computes_and_hit_tests_vertical_and_horizontal_scroll_bars() {
+        let vbar = ScrollBarState {
+            bar_id: 1,
+            x: 780,
+            y: 0,
+            width: 16,
+            height: 400,
+            whole: 1000,
+            portion: 250,
+            position: 375,
+            fg_rgb: 0x888888,
+            bg_rgb: 0x222222,
+            horizontal: false,
+        };
+        let (voff, vlen) = compute_scroll_bar_thumb(&vbar);
+        assert_eq!(vlen, 100);
+        assert_eq!(voff, 150);
+        assert_eq!(hit_test_scroll_bar(&vbar, 785, 50), Some(ScrollBarHit::AboveOrBefore));
+        assert_eq!(
+            hit_test_scroll_bar(&vbar, 785, 170),
+            Some(ScrollBarHit::Thumb { grab_offset: 20 })
+        );
+        assert_eq!(hit_test_scroll_bar(&vbar, 785, 350), Some(ScrollBarHit::BelowOrAfter));
+        assert_eq!(scroll_bar_drag_position(&vbar, 320, 20), (750, 1000));
+
+        let hbar = ScrollBarState {
+            bar_id: 2,
+            x: 0,
+            y: 500,
+            width: 400,
+            height: 16,
+            whole: 800,
+            portion: 400,
+            position: 200,
+            fg_rgb: 0x888888,
+            bg_rgb: 0x222222,
+            horizontal: true,
+        };
+        let (hoff, hlen) = compute_scroll_bar_thumb(&hbar);
+        assert_eq!(hlen, 200);
+        assert_eq!(hoff, 100);
+        assert_eq!(
+            hit_test_scroll_bar(&hbar, 150, 505),
+            Some(ScrollBarHit::Thumb { grab_offset: 50 })
+        );
+        assert_eq!(scroll_bar_drag_position(&hbar, 250, 50), (400, 400));
     }
 }

@@ -43,7 +43,32 @@ enum gpui_event_kind
   GPUI_EVENT_PREEDIT = 11,
   GPUI_EVENT_TEXT_COMMIT = 12,
   GPUI_EVENT_APPEARANCE = 14,
-  GPUI_EVENT_DROP_FILES = 15
+  GPUI_EVENT_DROP_FILES = 15,
+  GPUI_EVENT_SCROLL_BAR = 16
+};
+
+enum gpui_scroll_bar_part_ffi
+{
+  GPUI_SB_ABOVE_BEFORE = 0,
+  GPUI_SB_BELOW_AFTER = 1,
+  GPUI_SB_HANDLE = 2,
+  GPUI_SB_END_SCROLL = 3
+};
+
+struct gpui_scroll_bar_spec
+{
+  uint32_t bar_id;
+  int32_t x;
+  int32_t y;
+  int32_t width;
+  int32_t height;
+  int32_t whole;
+  int32_t portion;
+  int32_t position;
+  uint32_t fg_rgb;
+  uint32_t bg_rgb;
+  uint8_t horizontal;
+  uint8_t _pad[3];
 };
 
 enum gpui_cursor_style
@@ -256,6 +281,9 @@ extern size_t gpui_rust_take_event_text (uint32_t text_id,
 extern void gpui_rust_set_ime_cursor_rect (uint64_t window_id,
                                            int32_t x, int32_t y,
                                            int32_t width, int32_t height);
+extern void gpui_rust_set_scroll_bars (uint64_t window_id,
+                                       const struct gpui_scroll_bar_spec *bars,
+                                       size_t count);
 extern bool gpui_rust_clipboard_set (bool primary,
                                      const uint8_t *utf8_data,
                                      size_t len);
