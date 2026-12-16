@@ -535,6 +535,10 @@ struct EmacsWindowView {
     cursor_style: CursorStyle,
     hovered_child_cursor: Option<CursorStyle>,
     last_scale_factor: f32,
+    no_accept_focus: bool,
+    no_focus_on_map: bool,
+    requested_size: (i32, i32),
+    compositor_sized: bool,
     marked_text: String,
     ime_cursor_rect: Bounds<Pixels>,
     focus_handle: FocusHandle,
@@ -830,7 +834,10 @@ impl Render for EmacsWindowView {
                     cx.stop_propagation();
                 }
             }))
-            .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _window, _cx| {
+            .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if !this.no_accept_focus && !this.focus_handle.is_focused(window) {
+                    window.focus(&this.focus_handle, cx);
+                }
                 let (target_id, x, y, _) = this.hit_test(event.position);
                 push_mouse_button_event(
                     target_id,
@@ -1129,8 +1136,10 @@ async fn handle_commands(
                     continue;
                 }
 
-                let w = (width.max(100)) as f32;
-                let h = (height.max(80)) as f32;
+                let initial_w = width.max(100);
+                let initial_h = height.max(80);
+                let w = initial_w as f32;
+                let h = initial_h as f32;
                 let title_str: gpui::SharedString = title.into();
                 let kind = if override_redirect || z_group > 0 {
                     WindowKind::Floating
@@ -1150,7 +1159,8 @@ async fn handle_commands(
                         ..Default::default()
                     })
                 };
-                let should_focus = !no_accept_focus && !no_focus_on_map && visible;
+                let can_focus = !no_accept_focus;
+                let should_activate = can_focus && !no_focus_on_map;
 
                 let open_task = cx.update(|cx| {
                     let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
@@ -1158,7 +1168,7 @@ async fn handle_commands(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
                             titlebar,
-                            focus: should_focus,
+                            focus: should_activate,
                             show: visible,
                             kind,
                             app_id: Some("emacs".to_string()),
@@ -1176,7 +1186,7 @@ async fn handle_commands(
                             });
 
                             let focus_handle = cx.focus_handle();
-                            if should_focus {
+                            if can_focus {
                                 window.focus(&focus_handle, cx);
                             }
                             let initial_sf = window.scale_factor();
@@ -1194,13 +1204,19 @@ async fn handle_commands(
                             cx.new(|cx| {
                                 let bounds_sub = cx.observe_window_bounds(
                                     window,
-                                    move |_view, window, cx| {
+                                    move |view: &mut EmacsWindowView, window, cx| {
                                         update_window_scale(window_id, window, cx);
                                         refresh_monitors(cx);
                                         let sz = window.viewport_size();
                                         let w = f32::from(sz.width).round() as i32;
                                         let h = f32::from(sz.height).round() as i32;
                                         if w > 0 && h > 0 {
+                                            if (w - view.requested_size.0).abs() > 4
+                                                || (h - view.requested_size.1).abs() > 4
+                                            {
+                                                view.compositor_sized = true;
+                                                view.requested_size = (w, h);
+                                            }
                                             push_event(GpuiEvent {
                                                 kind: GPUI_EVENT_RESIZE,
                                                 window_id,
@@ -1213,11 +1229,18 @@ async fn handle_commands(
                                 );
                                 let active_sub = cx.observe_window_activation(
                                     window,
-                                    move |_view, window, _cx| {
+                                    move |view: &mut EmacsWindowView, window, cx| {
+                                        let active = window.is_window_active();
+                                        if active
+                                            && !view.no_accept_focus
+                                            && !view.focus_handle.is_focused(window)
+                                        {
+                                            window.focus(&view.focus_handle, cx);
+                                        }
                                         push_event(GpuiEvent {
                                             kind: GPUI_EVENT_FOCUS,
                                             window_id,
-                                            focused: u8::from(window.is_window_active()),
+                                            focused: u8::from(active),
                                             ..Default::default()
                                         });
                                     },
@@ -1229,6 +1252,10 @@ async fn handle_commands(
                                     cursor_style: CursorStyle::Arrow,
                                     hovered_child_cursor: None,
                                     last_scale_factor: initial_sf,
+                                    no_accept_focus,
+                                    no_focus_on_map,
+                                    requested_size: (initial_w, initial_h),
+                                    compositor_sized: false,
                                     marked_text: String::new(),
                                     ime_cursor_rect: Bounds::new(
                                         point(px(0.0), px(0.0)),
@@ -1247,7 +1274,7 @@ async fn handle_commands(
 
                 if let Ok(handle) = result {
                     windows.insert(window_id, handle);
-                    if should_focus {
+                    if should_activate && visible {
                         let _ = cx.update(|cx| cx.activate(true));
                         push_event(GpuiEvent {
                             kind: GPUI_EVENT_FOCUS,
@@ -1310,10 +1337,29 @@ async fn handle_commands(
                 height,
             } => {
                 if let Some(handle) = windows.get(&window_id) {
-                    let w = (width.max(1)) as f32;
-                    let h = (height.max(1)) as f32;
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.resize(size(px(w), px(h)));
+                    let target_w = width.max(1);
+                    let target_h = height.max(1);
+                    let _ = handle.update(cx, |view, window, _| {
+                        if view.compositor_sized
+                            || window.is_maximized()
+                            || window.is_fullscreen()
+                        {
+                            let sz = window.viewport_size();
+                            let vp_w = f32::from(sz.width).round() as i32;
+                            let vp_h = f32::from(sz.height).round() as i32;
+                            if vp_w > 0 && vp_h > 0 && (vp_w != width || vp_h != height) {
+                                push_event(GpuiEvent {
+                                    kind: GPUI_EVENT_RESIZE,
+                                    window_id,
+                                    width: vp_w,
+                                    height: vp_h,
+                                    ..Default::default()
+                                });
+                            }
+                        } else {
+                            view.requested_size = (target_w, target_h);
+                            window.resize(size(px(target_w as f32), px(target_h as f32)));
+                        }
                     });
                 } else if let Some(&top_id) = child_to_parent.get(&window_id)
                     && let Some(handle) = windows.get(&top_id)
@@ -1347,8 +1393,14 @@ async fn handle_commands(
             GpuiCommand::SetVisible { window_id, visible } => {
                 if let Some(handle) = windows.get(&window_id) {
                     if visible {
-                        let _ = handle.update(cx, |_, window, _| {
-                            window.activate_window();
+                        let _ = handle.update(cx, |view, window, cx| {
+                            if !view.no_accept_focus && !view.focus_handle.is_focused(window) {
+                                window.focus(&view.focus_handle, cx);
+                            }
+                            if !view.no_accept_focus && !view.no_focus_on_map {
+                                window.activate_window();
+                                cx.activate(true);
+                            }
                         });
                     }
                 } else if let Some(&top_id) = child_to_parent.get(&window_id)

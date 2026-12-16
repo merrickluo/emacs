@@ -767,7 +767,8 @@ gpui_create_frame (Lisp_Object parms)
   adjust_frame_size (f, FRAME_TEXT_WIDTH (f), FRAME_TEXT_HEIGHT (f),
 		     0, true, Qx_create_frame_2);
 
-  if (FRAME_PIXEL_WIDTH (f) != init_w || FRAME_PIXEL_HEIGHT (f) != init_h)
+  if (parent_id
+      && (FRAME_PIXEL_WIDTH (f) != init_w || FRAME_PIXEL_HEIGHT (f) != init_h))
     gpui_rust_resize_window (window_id,
 			     max (FRAME_PIXEL_WIDTH (f), 1),
 			     max (FRAME_PIXEL_HEIGHT (f), 1));
