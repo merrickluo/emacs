@@ -18,8 +18,8 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
     Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription,
     TextSystem, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, canvas, div, fill,
-    point, px, quad, rgb, size, transparent_black,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, anchored, canvas,
+    deferred, div, fill, point, px, quad, rgb, size, transparent_black,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
@@ -50,6 +50,150 @@ pub const GPUI_SB_ABOVE_BEFORE: u8 = 0;
 pub const GPUI_SB_BELOW_AFTER: u8 = 1;
 pub const GPUI_SB_HANDLE: u8 = 2;
 pub const GPUI_SB_END_SCROLL: u8 = 3;
+
+pub const GPUI_MENU_ENABLED: u32 = 1 << 0;
+pub const GPUI_MENU_SEPARATOR: u32 = 1 << 1;
+pub const GPUI_MENU_SUBMENU: u32 = 1 << 2;
+pub const GPUI_MENU_TOGGLE: u32 = 1 << 3;
+pub const GPUI_MENU_RADIO: u32 = 1 << 4;
+pub const GPUI_MENU_SELECTED: u32 = 1 << 5;
+pub const GPUI_MENU_TITLE: u32 = 1 << 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuiMenuItemFFI {
+    pub id: i32,
+    pub parent_id: i32,
+    pub flags: u32,
+    pub label: *const c_char,
+    pub shortcut: *const c_char,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PopupMenuItem {
+    id: i32,
+    parent_id: i32,
+    flags: u32,
+    label: String,
+    shortcut: String,
+}
+
+impl PopupMenuItem {
+    fn enabled(&self) -> bool {
+        self.flags & GPUI_MENU_ENABLED != 0
+    }
+
+    fn separator(&self) -> bool {
+        self.flags & GPUI_MENU_SEPARATOR != 0
+    }
+
+    fn submenu(&self) -> bool {
+        self.flags & GPUI_MENU_SUBMENU != 0
+    }
+
+    fn title(&self) -> bool {
+        self.flags & GPUI_MENU_TITLE != 0
+    }
+
+    fn toggle(&self) -> bool {
+        self.flags & GPUI_MENU_TOGGLE != 0
+    }
+
+    fn radio(&self) -> bool {
+        self.flags & GPUI_MENU_RADIO != 0
+    }
+
+    fn selected(&self) -> bool {
+        self.flags & GPUI_MENU_SELECTED != 0
+    }
+
+    fn is_selectable(&self) -> bool {
+        self.enabled() && !self.separator() && !self.title()
+    }
+}
+
+type ModalReply = Arc<(Mutex<Option<i32>>, Condvar)>;
+
+fn new_modal_reply() -> ModalReply {
+    Arc::new((Mutex::new(None), Condvar::new()))
+}
+
+fn resolve_reply(reply: &ModalReply, value: i32) {
+    let (lock, cvar) = &**reply;
+    if let Ok(mut guard) = lock.lock()
+        && guard.is_none()
+    {
+        *guard = Some(value);
+        cvar.notify_all();
+    }
+}
+
+fn wait_modal_reply(reply: &ModalReply) -> i32 {
+    let (lock, cvar) = &**reply;
+    let Ok(mut guard) = lock.lock() else {
+        return -1;
+    };
+    while guard.is_none() {
+        let Ok(next) = cvar.wait(guard) else {
+            return -1;
+        };
+        guard = next;
+    }
+    guard.unwrap_or(-1)
+}
+
+#[derive(Clone)]
+struct PopupMenuState {
+    x: i32,
+    y: i32,
+    title: String,
+    items: Vec<PopupMenuItem>,
+    open_submenu_id: Option<i32>,
+    selected_idx: Option<usize>,
+    reply: ModalReply,
+}
+
+#[derive(Clone)]
+struct DialogState {
+    header: String,
+    message: String,
+    buttons: Vec<PopupMenuItem>,
+    selected_idx: usize,
+    reply: ModalReply,
+}
+
+fn children_for_parent<'a>(items: &'a [PopupMenuItem], parent_id: i32) -> Vec<&'a PopupMenuItem> {
+    items.iter().filter(|it| it.parent_id == parent_id).collect()
+}
+
+fn step_selectable_index(
+    items: &[&PopupMenuItem],
+    current: Option<usize>,
+    delta: isize,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let len = items.len() as isize;
+    let mut idx = match current {
+        Some(i) => (i as isize + delta).rem_euclid(len),
+        None => {
+            if delta >= 0 {
+                0
+            } else {
+                len - 1
+            }
+        }
+    };
+    let step = if delta >= 0 { 1 } else { -1 };
+    for _ in 0..items.len() {
+        if items[idx as usize].is_selectable() {
+            return Some(idx as usize);
+        }
+        idx = (idx + step).rem_euclid(len);
+    }
+    None
+}
 
 pub const GPUI_CURSOR_DEFAULT: u32 = 0;
 pub const GPUI_CURSOR_TEXT: u32 = 1;
@@ -410,6 +554,21 @@ enum GpuiCommand {
     SetScrollBars {
         window_id: u64,
         bars: Vec<ScrollBarState>,
+    },
+    ShowPopupMenu {
+        window_id: u64,
+        x: i32,
+        y: i32,
+        title: String,
+        items: Vec<PopupMenuItem>,
+        reply: ModalReply,
+    },
+    ShowDialog {
+        window_id: u64,
+        header: String,
+        message: String,
+        buttons: Vec<PopupMenuItem>,
+        reply: ModalReply,
     },
     Shutdown,
 }
@@ -789,6 +948,8 @@ struct EmacsWindowView {
     scroll_bars: Vec<ScrollBarState>,
     hovered_scroll_bar: Option<u32>,
     active_scroll_drag: Option<ActiveScrollDrag>,
+    popup_menu: Option<PopupMenuState>,
+    dialog: Option<DialogState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -872,6 +1033,274 @@ impl EmacsWindowView {
         });
         true
     }
+
+    fn handle_modal_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(dialog) = self.dialog.as_mut() {
+            match key {
+                "escape" => {
+                    let reply = dialog.reply.clone();
+                    self.dialog = None;
+                    resolve_reply(&reply, -1);
+                    cx.notify();
+                }
+                "enter" | "return" => {
+                    let id = dialog
+                        .buttons
+                        .get(dialog.selected_idx)
+                        .map(|b| b.id)
+                        .unwrap_or(-1);
+                    let reply = dialog.reply.clone();
+                    self.dialog = None;
+                    resolve_reply(&reply, id);
+                    cx.notify();
+                }
+                "left" | "up" if !dialog.buttons.is_empty() => {
+                    let len = dialog.buttons.len();
+                    dialog.selected_idx = (dialog.selected_idx + len - 1) % len;
+                    cx.notify();
+                }
+                "right" | "down" | "tab" if !dialog.buttons.is_empty() => {
+                    dialog.selected_idx = (dialog.selected_idx + 1) % dialog.buttons.len();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        let Some(menu) = self.popup_menu.as_mut() else {
+            return false;
+        };
+        let root_items = children_for_parent(&menu.items, -1);
+        match key {
+            "escape" => {
+                if menu.open_submenu_id.take().is_some() {
+                    cx.notify();
+                } else {
+                    let reply = menu.reply.clone();
+                    self.popup_menu = None;
+                    resolve_reply(&reply, -1);
+                    cx.notify();
+                }
+            }
+            "up" => {
+                menu.selected_idx = step_selectable_index(&root_items, menu.selected_idx, -1);
+                menu.open_submenu_id = None;
+                cx.notify();
+            }
+            "down" => {
+                menu.selected_idx = step_selectable_index(&root_items, menu.selected_idx, 1);
+                menu.open_submenu_id = None;
+                cx.notify();
+            }
+            "right" => {
+                if let Some(idx) = menu.selected_idx
+                    && let Some(item) = root_items.get(idx)
+                    && item.submenu()
+                    && item.enabled()
+                {
+                    menu.open_submenu_id = Some(item.id);
+                    cx.notify();
+                }
+            }
+            "left" => {
+                if menu.open_submenu_id.take().is_some() {
+                    cx.notify();
+                }
+            }
+            "enter" | "return" => {
+                if let Some(idx) = menu.selected_idx
+                    && let Some(item) = root_items.get(idx)
+                    && item.is_selectable()
+                {
+                    if item.submenu() {
+                        menu.open_submenu_id = Some(item.id);
+                        cx.notify();
+                    } else if item.id >= 0 {
+                        let chosen = item.id;
+                        let reply = menu.reply.clone();
+                        self.popup_menu = None;
+                        resolve_reply(&reply, chosen);
+                        cx.notify();
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+struct MenuColors {
+    bg: u32,
+    border: u32,
+    fg: u32,
+    muted: u32,
+    hover_bg: u32,
+    sep: u32,
+}
+
+fn modal_colors(dark: bool) -> MenuColors {
+    if dark {
+        MenuColors {
+            bg: 0x25262b,
+            border: 0x43464f,
+            fg: 0xe6e8ee,
+            muted: 0x8c909c,
+            hover_bg: 0x3b4252,
+            sep: 0x383a42,
+        }
+    } else {
+        MenuColors {
+            bg: 0xfafafb,
+            border: 0xd0d3dc,
+            fg: 0x1e2026,
+            muted: 0x767a85,
+            hover_bg: 0xe4e8f2,
+            sep: 0xe2e4eb,
+        }
+    }
+}
+
+fn render_menu_panel(
+    items: &[&PopupMenuItem],
+    selected_idx: Option<usize>,
+    open_submenu_id: Option<i32>,
+    colors: &MenuColors,
+    is_root: bool,
+    menu_title: &str,
+    cx: &mut Context<EmacsWindowView>,
+) -> gpui::Div {
+    let mut panel = div()
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_w(px(210.0))
+        .max_w(px(360.0))
+        .p(px(4.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(colors.border))
+        .bg(rgb(colors.bg))
+        .text_color(rgb(colors.fg))
+        .text_sm();
+
+    if is_root && !menu_title.is_empty() {
+        panel = panel
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_color(rgb(colors.muted))
+                    .child(menu_title.to_string()),
+            )
+            .child(div().h(px(1.0)).my(px(2.0)).bg(rgb(colors.sep)));
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.separator() {
+            panel = panel.child(div().h(px(1.0)).my(px(2.0)).bg(rgb(colors.sep)));
+            continue;
+        }
+        if item.title() {
+            panel = panel.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .text_color(rgb(colors.muted))
+                    .child(item.label.clone()),
+            );
+            continue;
+        }
+
+        let enabled = item.enabled();
+        let is_submenu = item.submenu();
+        let item_id = item.id;
+        let highlighted = if is_root {
+            selected_idx == Some(idx) || (is_submenu && open_submenu_id == Some(item_id))
+        } else {
+            false
+        };
+        let prefix = if item.toggle() {
+            if item.selected() { "✓ " } else { "  " }
+        } else if item.radio() {
+            if item.selected() { "● " } else { "○ " }
+        } else {
+            ""
+        };
+        let label_text = format!("{prefix}{}", item.label);
+        let suffix_text = if is_submenu {
+            "▸".to_string()
+        } else {
+            item.shortcut.clone()
+        };
+
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded_sm()
+            .text_color(rgb(if enabled { colors.fg } else { colors.muted }))
+            .child(div().child(label_text));
+
+        if !suffix_text.is_empty() {
+            row = row.child(
+                div()
+                    .text_color(rgb(colors.muted))
+                    .child(suffix_text),
+            );
+        }
+
+        if highlighted {
+            row = row.bg(rgb(colors.hover_bg));
+        }
+        if enabled {
+            let hover_bg = colors.hover_bg;
+            row = row.hover(move |s| s.bg(rgb(hover_bg)));
+            row = row.on_mouse_move(cx.listener(move |this, _, _window, cx| {
+                if let Some(menu) = this.popup_menu.as_mut() {
+                    let mut changed = false;
+                    if is_root && menu.selected_idx != Some(idx) {
+                        menu.selected_idx = Some(idx);
+                        changed = true;
+                    }
+                    let next_sub = if is_submenu { Some(item_id) } else if is_root { None } else { menu.open_submenu_id };
+                    if menu.open_submenu_id != next_sub {
+                        menu.open_submenu_id = next_sub;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }));
+            row = row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _window, cx| {
+                    if let Some(menu) = this.popup_menu.as_mut() {
+                        if is_submenu {
+                            menu.open_submenu_id = Some(item_id);
+                            cx.notify();
+                        } else if item_id >= 0 {
+                            let reply = menu.reply.clone();
+                            this.popup_menu = None;
+                            resolve_reply(&reply, item_id);
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        }
+
+        panel = panel.child(row);
+    }
+
+    panel
 }
 
 fn paint_scroll_bars(
@@ -1191,7 +1620,11 @@ impl Render for EmacsWindowView {
                 )
                 .size_full(),
             )
-            .on_key_down(cx.listener(move |_this, event: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if this.handle_modal_key(event.keystroke.key.as_str(), cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some((code, modifiers, is_non_ascii)) = translate_keystroke(&event.keystroke)
                 {
                     push_event(GpuiEvent {
@@ -1436,6 +1869,127 @@ impl Render for EmacsWindowView {
                         false,
                     );
                 }),
+            );
+        }
+
+        if let Some(menu) = self.popup_menu.as_ref() {
+            let colors = modal_colors(self.last_dark.unwrap_or(false));
+            let root_items = children_for_parent(&menu.items, -1);
+            let root_panel = render_menu_panel(
+                &root_items,
+                menu.selected_idx,
+                menu.open_submenu_id,
+                &colors,
+                true,
+                &menu.title,
+                cx,
+            );
+            let mut container = div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(4.0))
+                .on_mouse_down_out(cx.listener(move |this, _, _window, cx| {
+                    if let Some(m) = this.popup_menu.take() {
+                        resolve_reply(&m.reply, -1);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(root_panel);
+
+            if let Some(sub_id) = menu.open_submenu_id {
+                let sub_items = children_for_parent(&menu.items, sub_id);
+                if !sub_items.is_empty() {
+                    let sub_panel = render_menu_panel(
+                        &sub_items,
+                        None,
+                        None,
+                        &colors,
+                        false,
+                        "",
+                        cx,
+                    );
+                    container = container.child(sub_panel);
+                }
+            }
+
+            let pos = point(px(menu.x as f32), px(menu.y as f32));
+            root = root.child(
+                deferred(
+                    anchored()
+                        .position(pos)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(container),
+                )
+                .with_priority(10),
+            );
+        }
+
+        if let Some(dialog) = self.dialog.as_ref() {
+            let colors = modal_colors(self.last_dark.unwrap_or(false));
+            let mut btn_row = div().flex().flex_row().justify_end().gap(px(8.0));
+            for (idx, btn) in dialog.buttons.iter().enumerate() {
+                let btn_id = btn.id;
+                let enabled = btn.enabled();
+                let selected = idx == dialog.selected_idx;
+                let hover_bg = colors.hover_bg;
+                let mut button_el = div()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(colors.border))
+                    .text_color(rgb(if enabled { colors.fg } else { colors.muted }))
+                    .child(btn.label.clone());
+                if selected {
+                    button_el = button_el.bg(rgb(colors.hover_bg));
+                }
+                if enabled {
+                    button_el = button_el.hover(move |s| s.bg(rgb(hover_bg)));
+                    button_el = button_el.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            if let Some(d) = this.dialog.take() {
+                                resolve_reply(&d.reply, btn_id);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    );
+                }
+                btn_row = btn_row.child(button_el);
+            }
+
+            let card = div()
+                .occlude()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .min_w(px(280.0))
+                .max_w(px(460.0))
+                .p(px(16.0))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(colors.border))
+                .bg(rgb(colors.bg))
+                .text_color(rgb(colors.fg))
+                .text_sm()
+                .child(div().text_color(rgb(colors.muted)).child(dialog.header.clone()))
+                .child(div().child(dialog.message.clone()))
+                .child(btn_row);
+
+            root = root.child(
+                deferred(
+                    div()
+                        .occlude()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                )
+                .with_priority(20),
             );
         }
 
@@ -1782,6 +2336,8 @@ async fn handle_commands(
                                     scroll_bars: Vec::new(),
                                     hovered_scroll_bar: None,
                                     active_scroll_drag: None,
+                                    popup_menu: None,
+                                    dialog: None,
                                     _subscriptions: vec![bounds_sub, active_sub, appearance_sub],
                                 }
                             })
@@ -1818,7 +2374,13 @@ async fn handle_commands(
                     }
                 } else if let Some(handle) = windows.remove(&window_id) {
                     child_to_parent.retain(|_, &mut p| p != window_id);
-                    let _ = handle.update(cx, |_, window, _| {
+                    let _ = handle.update(cx, |view, window, _| {
+                        if let Some(m) = view.popup_menu.take() {
+                            resolve_reply(&m.reply, -1);
+                        }
+                        if let Some(d) = view.dialog.take() {
+                            resolve_reply(&d.reply, -1);
+                        }
                         window.remove_window();
                     });
                 }
@@ -2243,9 +2805,87 @@ async fn handle_commands(
                     });
                 }
             }
+            GpuiCommand::ShowPopupMenu {
+                window_id,
+                x,
+                y,
+                title,
+                items,
+                reply,
+            } => {
+                let top_id = resolve_top_parent(&child_to_parent, window_id);
+                let Some(handle) = windows.get(&top_id) else {
+                    resolve_reply(&reply, -1);
+                    continue;
+                };
+                let (ox, oy) = if top_id != window_id {
+                    let mut off = (0, 0);
+                    let _ = handle.update(cx, |view, _, _| {
+                        off = view.frame_origin(window_id);
+                    });
+                    off
+                } else {
+                    (0, 0)
+                };
+                let first_sel = {
+                    let roots = children_for_parent(&items, -1);
+                    step_selectable_index(&roots, None, 1)
+                };
+                let _ = handle.update(cx, |view, _, cx| {
+                    if let Some(prev) = view.popup_menu.take() {
+                        resolve_reply(&prev.reply, -1);
+                    }
+                    view.popup_menu = Some(PopupMenuState {
+                        x: x + ox,
+                        y: y + oy,
+                        title,
+                        items,
+                        open_submenu_id: None,
+                        selected_idx: first_sel,
+                        reply,
+                    });
+                    cx.notify();
+                });
+            }
+            GpuiCommand::ShowDialog {
+                window_id,
+                header,
+                message,
+                buttons,
+                reply,
+            } => {
+                let top_id = resolve_top_parent(&child_to_parent, window_id);
+                let Some(handle) = windows.get(&top_id) else {
+                    resolve_reply(&reply, -1);
+                    continue;
+                };
+                let first_enabled = buttons.iter().position(|b| b.enabled()).unwrap_or(0);
+                let _ = handle.update(cx, |view, _, cx| {
+                    if let Some(prev) = view.dialog.take() {
+                        resolve_reply(&prev.reply, -1);
+                    }
+                    if let Some(m) = view.popup_menu.take() {
+                        resolve_reply(&m.reply, -1);
+                    }
+                    view.dialog = Some(DialogState {
+                        header,
+                        message,
+                        buttons,
+                        selected_idx: first_enabled,
+                        reply,
+                    });
+                    cx.notify();
+                });
+            }
             GpuiCommand::Shutdown => {
                 for (_, handle) in windows.drain() {
-                    let _ = handle.update(cx, |_, window, _| {
+                    let _ = handle.update(cx, |view, window, _| {
+                        if let Some(m) = view.popup_menu.take() {
+                            resolve_reply(&m.reply, -1);
+                        }
+                        if let Some(d) = view.dialog.take() {
+                            resolve_reply(&d.reply, -1);
+                        }
                         window.remove_window();
                     });
                 }
@@ -2587,6 +3227,96 @@ pub extern "C" fn gpui_rust_set_scroll_bars(
     let _ = rt
         .cmd_tx
         .send_blocking(GpuiCommand::SetScrollBars { window_id, bars: parsed });
+}
+
+fn parse_menu_items(items: *const GpuiMenuItemFFI, count: usize) -> Vec<PopupMenuItem> {
+    if items.is_null() || count == 0 {
+        return Vec::new();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(items, count) };
+    slice
+        .iter()
+        .map(|it| PopupMenuItem {
+            id: it.id,
+            parent_id: it.parent_id,
+            flags: it.flags,
+            label: cstr_to_string(it.label, ""),
+            shortcut: cstr_to_string(it.shortcut, ""),
+        })
+        .collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_show_popup_menu(
+    window_id: u64,
+    x: i32,
+    y: i32,
+    title: *const c_char,
+    items: *const GpuiMenuItemFFI,
+    count: usize,
+) -> i32 {
+    let Some(rt) = runtime() else {
+        return -1;
+    };
+    let title_str = if title.is_null() {
+        String::new()
+    } else {
+        cstr_to_string(title, "")
+    };
+    let parsed = parse_menu_items(items, count);
+    if parsed.is_empty() {
+        return -1;
+    }
+    let reply = new_modal_reply();
+    if rt
+        .cmd_tx
+        .send_blocking(GpuiCommand::ShowPopupMenu {
+            window_id,
+            x,
+            y,
+            title: title_str,
+            items: parsed,
+            reply: reply.clone(),
+        })
+        .is_err()
+    {
+        return -1;
+    }
+    wait_modal_reply(&reply)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_show_dialog(
+    window_id: u64,
+    header: *const c_char,
+    message: *const c_char,
+    buttons: *const GpuiMenuItemFFI,
+    count: usize,
+) -> i32 {
+    let Some(rt) = runtime() else {
+        return -1;
+    };
+    let header_str = cstr_to_string(header, "Question");
+    let message_str = cstr_to_string(message, "");
+    let parsed = parse_menu_items(buttons, count);
+    if parsed.is_empty() {
+        return -1;
+    }
+    let reply = new_modal_reply();
+    if rt
+        .cmd_tx
+        .send_blocking(GpuiCommand::ShowDialog {
+            window_id,
+            header: header_str,
+            message: message_str,
+            buttons: parsed,
+            reply: reply.clone(),
+        })
+        .is_err()
+    {
+        return -1;
+    }
+    wait_modal_reply(&reply)
 }
 
 #[unsafe(no_mangle)]
@@ -3524,5 +4254,58 @@ mod tests {
             Some(ScrollBarHit::Thumb { grab_offset: 50 })
         );
         assert_eq!(scroll_bar_drag_position(&hbar, 250, 50), (400, 400));
+    }
+
+    #[test]
+    fn filters_popup_menu_submenus_steps_selection_and_resolves_reply() {
+        let items = vec![
+            PopupMenuItem {
+                id: -1,
+                parent_id: -1,
+                flags: GPUI_MENU_SEPARATOR,
+                label: String::new(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 3,
+                parent_id: -1,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "File".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 11,
+                parent_id: 3,
+                flags: GPUI_MENU_ENABLED,
+                label: "Open".to_string(),
+                shortcut: "C-x C-f".to_string(),
+            },
+            PopupMenuItem {
+                id: 19,
+                parent_id: -1,
+                flags: 0,
+                label: "Disabled".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 27,
+                parent_id: -1,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_TOGGLE | GPUI_MENU_SELECTED,
+                label: "Auto Save".to_string(),
+                shortcut: String::new(),
+            },
+        ];
+
+        let root = children_for_parent(&items, -1);
+        assert_eq!(root.len(), 4);
+        assert_eq!(children_for_parent(&items, 3).len(), 1);
+        assert_eq!(step_selectable_index(&root, None, 1), Some(1));
+        assert_eq!(step_selectable_index(&root, Some(1), 1), Some(3));
+        assert_eq!(step_selectable_index(&root, Some(3), -1), Some(1));
+
+        let reply = new_modal_reply();
+        resolve_reply(&reply, 27);
+        resolve_reply(&reply, 99);
+        assert_eq!(wait_modal_reply(&reply), 27);
     }
 }

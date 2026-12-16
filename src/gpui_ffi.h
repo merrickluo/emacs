@@ -71,6 +71,26 @@ struct gpui_scroll_bar_spec
   uint8_t _pad[3];
 };
 
+enum gpui_menu_item_flags
+{
+  GPUI_MENU_ENABLED = 1 << 0,
+  GPUI_MENU_SEPARATOR = 1 << 1,
+  GPUI_MENU_SUBMENU = 1 << 2,
+  GPUI_MENU_TOGGLE = 1 << 3,
+  GPUI_MENU_RADIO = 1 << 4,
+  GPUI_MENU_SELECTED = 1 << 5,
+  GPUI_MENU_TITLE = 1 << 6
+};
+
+struct gpui_menu_item
+{
+  int32_t id;
+  int32_t parent_id;
+  uint32_t flags;
+  const char *label;
+  const char *shortcut;
+};
+
 enum gpui_cursor_style
 {
   GPUI_CURSOR_DEFAULT = 0,
@@ -290,6 +310,16 @@ extern bool gpui_rust_clipboard_set (bool primary,
 extern ptrdiff_t gpui_rust_clipboard_get (bool primary,
                                           uint8_t *out_buf,
                                           size_t cap);
+extern int32_t gpui_rust_show_popup_menu (uint64_t window_id,
+                                          int32_t x, int32_t y,
+                                          const char *title,
+                                          const struct gpui_menu_item *items,
+                                          size_t count);
+extern int32_t gpui_rust_show_dialog (uint64_t window_id,
+                                      const char *header,
+                                      const char *message,
+                                      const struct gpui_menu_item *buttons,
+                                      size_t count);
 
 #ifdef __cplusplus
 }
