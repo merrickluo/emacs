@@ -242,6 +242,8 @@ extern void gpui_unvisualize_frame (struct frame *f);
 extern void gpui_free_frame_resources (struct frame *f);
 extern double gpui_frame_scale_factor (struct frame *f);
 extern void gpui_init_frame_cursors (struct frame *f);
+extern void gpui_new_focus_frame (struct gpui_display_info *dpyinfo,
+				  struct frame *frame);
 
 extern void syms_of_gpuiterm (void);
 extern void syms_of_gpuifns (void);

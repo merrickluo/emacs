@@ -229,16 +229,26 @@ gpui_modifiers_to_emacs (uint32_t mods)
 static void
 gpui_flush (struct frame *f);
 
+static bool
+gpui_frame_is_ancestor (struct frame *ancestor, struct frame *f)
+{
+  struct frame *cur = f;
+  while (cur)
+    {
+      if (cur == ancestor)
+	return true;
+      cur = FRAME_PARENT_FRAME (cur);
+    }
+  return false;
+}
+
 static void
-gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
+gpui_update_highlight_frame (struct gpui_display_info *dpyinfo)
 {
   struct frame *old_hl = dpyinfo->highlight_frame;
+  struct frame *frame = dpyinfo->focused_frame;
 
-  if (frame == dpyinfo->focused_frame)
-    return;
-
-  dpyinfo->focused_frame = frame;
-  if (frame)
+  if (frame && FRAME_LIVE_P (frame))
     {
       dpyinfo->highlight_frame
 	= (FRAMEP (FRAME_FOCUS_FRAME (frame))
@@ -263,6 +273,16 @@ gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
       gui_update_cursor (dpyinfo->highlight_frame, true);
       gpui_flush (dpyinfo->highlight_frame);
     }
+}
+
+void
+gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
+{
+  if (frame == dpyinfo->focused_frame)
+    return;
+
+  dpyinfo->focused_frame = frame;
+  gpui_update_highlight_frame (dpyinfo);
 }
 
 static void
@@ -385,6 +405,17 @@ gpui_take_event_text_lisp (uint32_t text_id)
   return str;
 }
 
+static struct frame *
+gpui_route_key_target (struct gpui_display_info *dpyinfo, struct frame *f)
+{
+  if (dpyinfo->focused_frame && FRAME_LIVE_P (dpyinfo->focused_frame)
+      && dpyinfo->focused_frame != f
+      && !FRAME_NO_ACCEPT_FOCUS (dpyinfo->focused_frame)
+      && gpui_frame_is_ancestor (f, dpyinfo->focused_frame))
+    return dpyinfo->focused_frame;
+  return f;
+}
+
 static int
 gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 {
@@ -409,6 +440,7 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	case GPUI_EVENT_KEY:
 	  if (!f)
 	    break;
+	  f = gpui_route_key_target (dpyinfo, f);
 	  {
 	    Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
 	    if (!hlinfo->mouse_face_hidden && INTEGERP (Vmouse_highlight))
@@ -475,6 +507,23 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  {
 	    int btn = (int) ev.code;
 	    bool pressed = ev.focused != 0;
+
+	    if (pressed && !FRAME_NO_ACCEPT_FOCUS (f)
+		&& dpyinfo->focused_frame != f
+		&& (FRAME_PARENT_FRAME (f) != NULL
+		    || (dpyinfo->focused_frame
+			&& FRAME_PARENT_FRAME (dpyinfo->focused_frame) != NULL)))
+	      {
+		struct input_event focus_ev;
+		gpui_new_focus_frame (dpyinfo, f);
+		dpyinfo->focus_event_frame = f;
+		EVENT_INIT (focus_ev);
+		focus_ev.kind = FOCUS_IN_EVENT;
+		focus_ev.timestamp = ev.timestamp_ms;
+		XSETFRAME (focus_ev.frame_or_window, f);
+		kbd_buffer_store_event_hold (&focus_ev, hold_quit);
+		count++;
+	      }
 
 	    dpyinfo->last_mouse_motion_frame = f;
 	    dpyinfo->last_mouse_motion_x = ev.width;
@@ -550,6 +599,7 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	case GPUI_EVENT_PREEDIT:
 	  if (!f)
 	    break;
+	  f = gpui_route_key_target (dpyinfo, f);
 	  inev.kind = PREEDIT_TEXT_EVENT;
 	  inev.code = 0;
 	  inev.timestamp = ev.timestamp_ms;
@@ -566,6 +616,7 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	case GPUI_EVENT_TEXT_COMMIT:
 	  if (!f || ev.code == 0)
 	    break;
+	  f = gpui_route_key_target (dpyinfo, f);
 	  {
 	    Lisp_Object str = gpui_take_event_text_lisp (ev.code);
 	    ptrdiff_t nchars = SCHARS (str);
@@ -2244,10 +2295,21 @@ gpui_set_window_size (struct frame *f, bool change_gravity,
 static void
 gpui_set_frame_offset (struct frame *f, int x, int y, int change_gravity)
 {
-  ((void) f);
-  ((void) x);
-  ((void) y);
-  ((void) change_gravity);
+  if (change_gravity > 0)
+    {
+      f->left_pos = x;
+      f->top_pos = y;
+      f->size_hint_flags &= ~(XNegative | YNegative);
+      if (x < 0)
+	f->size_hint_flags |= XNegative;
+      if (y < 0)
+	f->size_hint_flags |= YNegative;
+      f->win_gravity = NorthWestGravity;
+    }
+
+  if (change_gravity != 0 && FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_position (FRAME_GPUI_WINDOW (f),
+				   f->left_pos, f->top_pos);
 }
 
 void
@@ -2266,6 +2328,8 @@ gpui_iconify_frame (struct frame *f)
     return;
   SET_FRAME_VISIBLE (f, false);
   SET_FRAME_ICONIFIED (f, true);
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_iconify_window (FRAME_GPUI_WINDOW (f));
 }
 
 void
@@ -2277,6 +2341,8 @@ gpui_visualize_frame (struct frame *f)
       SET_FRAME_ICONIFIED (f, false);
       SET_FRAME_GARBAGED (f);
     }
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_visible (FRAME_GPUI_WINDOW (f), true);
 }
 
 void
@@ -2284,28 +2350,40 @@ gpui_unvisualize_frame (struct frame *f)
 {
   if (FRAME_VISIBLE_P (f))
     SET_FRAME_VISIBLE (f, false);
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_visible (FRAME_GPUI_WINDOW (f), false);
 }
 
 static void
 gpui_focus_frame (struct frame *f, bool noactivate)
 {
-  ((void) noactivate);
+  if (!f || FRAME_NO_ACCEPT_FOCUS (f))
+    return;
 
-  if (FRAME_GPUI_WINDOW (f))
-    gpui_rust_focus_window (FRAME_GPUI_WINDOW (f));
+  struct gpui_display_info *dpyinfo = FRAME_DISPLAY_INFO (f);
+  gpui_new_focus_frame (dpyinfo, f);
+
+  if (!noactivate && FRAME_GPUI_WINDOW (f))
+    {
+      gpui_rust_focus_window (FRAME_GPUI_WINDOW (f));
+      if (FRAME_PARENT_FRAME (f))
+	gpui_rust_raise_lower_window (FRAME_GPUI_WINDOW (f), true);
+    }
 }
 
 static void
 gpui_frame_rehighlight (struct frame *f)
 {
-  ((void) f);
+  if (!f || !FRAME_LIVE_P (f))
+    return;
+  gpui_update_highlight_frame (FRAME_DISPLAY_INFO (f));
 }
 
 static void
 gpui_frame_raise_lower (struct frame *f, bool raise_flag)
 {
-  if (raise_flag && FRAME_GPUI_WINDOW (f))
-    gpui_rust_focus_window (FRAME_GPUI_WINDOW (f));
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_raise_lower_window (FRAME_GPUI_WINDOW (f), raise_flag);
 }
 
 static Lisp_Object
@@ -2468,6 +2546,13 @@ gpui_free_frame_resources (struct frame *f)
 
   if (dpyinfo)
     {
+      struct frame *parent = FRAME_PARENT_FRAME (f);
+      if ((f == dpyinfo->focused_frame || f == dpyinfo->highlight_frame)
+	  && parent && FRAME_LIVE_P (parent) && FRAME_GPUI_P (parent))
+	{
+	  dpyinfo->focus_event_frame = parent;
+	  gpui_new_focus_frame (dpyinfo, parent);
+	}
       if (f == dpyinfo->highlight_frame)
 	dpyinfo->highlight_frame = NULL;
       if (f == dpyinfo->focused_frame)

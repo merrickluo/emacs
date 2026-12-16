@@ -211,6 +211,125 @@ gpui_set_internal_border_width (struct frame *f, Lisp_Object arg,
     }
 }
 
+static int8_t
+gpui_z_group_to_ffi (enum z_group group)
+{
+  switch (group)
+    {
+    case z_group_above:
+      return 1;
+    case z_group_below:
+      return -1;
+    default:
+      return 0;
+    }
+}
+
+static void
+gpui_set_undecorated (struct frame *f, Lisp_Object new_value,
+		      Lisp_Object old_value)
+{
+  ((void) old_value);
+  bool undec = !NILP (new_value);
+
+  if (undec == FRAME_UNDECORATED (f))
+    return;
+
+  FRAME_UNDECORATED (f) = undec;
+  if (FRAME_GPUI_WINDOW (f) && !FRAME_PARENT_FRAME (f))
+    gpui_rust_set_window_decorations (FRAME_GPUI_WINDOW (f), undec);
+}
+
+static void
+gpui_set_parent_frame (struct frame *f, Lisp_Object new_value,
+		       Lisp_Object old_value)
+{
+  struct frame *p = NULL;
+  uint64_t new_parent_id = 0;
+
+  if (!NILP (new_value))
+    {
+      if (!FRAMEP (new_value)
+	  || !FRAME_LIVE_P (p = XFRAME (new_value))
+	  || !FRAME_GPUI_P (p)
+	  || p == f)
+	{
+	  store_frame_param (f, Qparent_frame, old_value);
+	  error ("Invalid specification of `parent-frame'");
+	}
+      new_parent_id = FRAME_GPUI_WINDOW (p);
+    }
+
+  if (EQ (new_value, f->parent_frame))
+    return;
+
+  fset_parent_frame (f, new_value);
+  FRAME_OUTPUT_DATA (f)->parent_desc
+    = p ? FRAME_NATIVE_WINDOW (p) : NULL;
+
+  if (FRAME_GPUI_WINDOW (f) && new_parent_id != 0)
+    gpui_rust_reparent_window (FRAME_GPUI_WINDOW (f), new_parent_id,
+			       f->left_pos, f->top_pos);
+}
+
+static void
+gpui_set_skip_taskbar (struct frame *f, Lisp_Object new_value,
+		       Lisp_Object old_value)
+{
+  ((void) old_value);
+  FRAME_SKIP_TASKBAR (f) = !NILP (new_value);
+}
+
+static void
+gpui_set_no_focus_on_map (struct frame *f, Lisp_Object new_value,
+			  Lisp_Object old_value)
+{
+  ((void) old_value);
+  FRAME_NO_FOCUS_ON_MAP (f) = !NILP (new_value);
+}
+
+static void
+gpui_set_no_accept_focus (struct frame *f, Lisp_Object new_value,
+			  Lisp_Object old_value)
+{
+  ((void) old_value);
+  FRAME_NO_ACCEPT_FOCUS (f) = !NILP (new_value);
+}
+
+static void
+gpui_set_z_group (struct frame *f, Lisp_Object new_value, Lisp_Object old_value)
+{
+  enum z_group group;
+
+  ((void) old_value);
+  if (NILP (new_value))
+    group = z_group_none;
+  else if (EQ (new_value, Qabove))
+    group = z_group_above;
+  else if (EQ (new_value, Qabove_suspended))
+    group = z_group_above_suspended;
+  else if (EQ (new_value, Qbelow))
+    group = z_group_below;
+  else
+    error ("Invalid z-group specification");
+
+  if (group == FRAME_Z_GROUP (f))
+    return;
+
+  FRAME_Z_GROUP (f) = group;
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_rust_set_window_z_group (FRAME_GPUI_WINDOW (f),
+				  gpui_z_group_to_ffi (group));
+}
+
+static void
+gpui_set_override_redirect (struct frame *f, Lisp_Object new_value,
+			    Lisp_Object old_value)
+{
+  ((void) old_value);
+  FRAME_OVERRIDE_REDIRECT (f) = !NILP (new_value);
+}
+
 static void
 gpui_set_child_frame_border_width (struct frame *f, Lisp_Object arg,
 				   Lisp_Object oldval)
@@ -229,7 +348,13 @@ gpui_set_child_frame_border_width (struct frame *f, Lisp_Object arg,
     {
       f->child_frame_border_width = border;
       if (FRAME_GPUI_WINDOW (f))
-	adjust_frame_size (f, -1, -1, 3, 0, Qchild_frame_border_width);
+	{
+	  gpui_rust_set_window_border (FRAME_GPUI_WINDOW (f),
+				       max (border, 0),
+				       (uint32_t) (FRAME_FOREGROUND_PIXEL (f)
+						   & 0x00ffffffu));
+	  adjust_frame_size (f, -1, -1, 3, 0, Qchild_frame_border_width);
+	}
       SET_FRAME_GARBAGED (f);
     }
 }
@@ -516,6 +641,20 @@ gpui_create_frame (Lisp_Object parms)
 			 "rightFringe", "RightFringe", RES_TYPE_NUMBER);
   gui_default_parameter (f, parms, Qno_special_glyphs, Qnil,
 			 NULL, NULL, RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qparent_frame, Qnil,
+			 NULL, NULL, RES_TYPE_SYMBOL);
+  gui_default_parameter (f, parms, Qundecorated, Qnil,
+			 NULL, NULL, RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qskip_taskbar, Qnil,
+			 NULL, NULL, RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qno_focus_on_map, Qnil,
+			 NULL, NULL, RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qno_accept_focus, Qnil,
+			 NULL, NULL, RES_TYPE_BOOLEAN);
+  gui_default_parameter (f, parms, Qz_group, Qnil,
+			 NULL, NULL, RES_TYPE_SYMBOL);
+  gui_default_parameter (f, parms, Qoverride_redirect, Qnil,
+			 NULL, NULL, RES_TYPE_BOOLEAN);
 
   init_frame_faces (f);
 
@@ -558,11 +697,43 @@ gpui_create_frame (Lisp_Object parms)
   const char *title_cstr = STRINGP (title_obj)
     ? SSDATA (ENCODE_UTF_8 (title_obj)) : "Emacs";
 
-  uint64_t window_id
-    = gpui_rust_create_window (max (FRAME_PIXEL_WIDTH (f), 640),
-			       max (FRAME_PIXEL_HEIGHT (f), 480),
-			       title_cstr,
-			       FRAME_OUTPUT_DATA (f)->bg_rgb);
+  Lisp_Object visibility = gui_display_get_arg (dpyinfo, parms, Qvisibility,
+						0, 0, RES_TYPE_SYMBOL);
+  if (BASE_EQ (visibility, Qunbound))
+    visibility = Qt;
+  bool initial_visible = !NILP (visibility) && !EQ (visibility, Qicon);
+
+  struct frame *parent_f = FRAME_PARENT_FRAME (f);
+  uint64_t parent_id = parent_f ? FRAME_GPUI_WINDOW (parent_f) : 0;
+  int32_t init_w = parent_id
+    ? max (FRAME_PIXEL_WIDTH (f), 1) : max (FRAME_PIXEL_WIDTH (f), 640);
+  int32_t init_h = parent_id
+    ? max (FRAME_PIXEL_HEIGHT (f), 1) : max (FRAME_PIXEL_HEIGHT (f), 480);
+  int32_t border_w = 0;
+  if (parent_id)
+    border_w = (FRAME_CHILD_FRAME_BORDER_WIDTH (f) >= 0
+		? FRAME_CHILD_FRAME_BORDER_WIDTH (f)
+		: FRAME_INTERNAL_BORDER_WIDTH (f));
+
+  struct gpui_window_config cfg = {
+    .x = f->left_pos,
+    .y = f->top_pos,
+    .width = init_w,
+    .height = init_h,
+    .bg_rgb = FRAME_OUTPUT_DATA (f)->bg_rgb,
+    .border_rgb = (uint32_t) (FRAME_FOREGROUND_PIXEL (f) & 0x00ffffffu),
+    .border_width = max (border_w, 0),
+    .parent_window_id = parent_id,
+    .title = title_cstr,
+    .undecorated = FRAME_UNDECORATED (f) ? 1 : 0,
+    .no_accept_focus = FRAME_NO_ACCEPT_FOCUS (f) ? 1 : 0,
+    .no_focus_on_map = FRAME_NO_FOCUS_ON_MAP (f) ? 1 : 0,
+    .visible = initial_visible ? 1 : 0,
+    .z_group = gpui_z_group_to_ffi (FRAME_Z_GROUP (f)),
+    .override_redirect = FRAME_OVERRIDE_REDIRECT (f) ? 1 : 0,
+  };
+
+  uint64_t window_id = gpui_rust_create_window_ex (&cfg);
   if (window_id == 0)
     xsignal1 (Qerror, build_unibyte_string ("Could not create GPUI window"));
 
@@ -596,10 +767,11 @@ gpui_create_frame (Lisp_Object parms)
   adjust_frame_size (f, FRAME_TEXT_WIDTH (f), FRAME_TEXT_HEIGHT (f),
 		     0, true, Qx_create_frame_2);
 
-  Lisp_Object visibility = gui_display_get_arg (dpyinfo, parms, Qvisibility,
-						0, 0, RES_TYPE_SYMBOL);
-  if (BASE_EQ (visibility, Qunbound))
-    visibility = Qt;
+  if (FRAME_PIXEL_WIDTH (f) != init_w || FRAME_PIXEL_HEIGHT (f) != init_h)
+    gpui_rust_resize_window (window_id,
+			     max (FRAME_PIXEL_WIDTH (f), 1),
+			     max (FRAME_PIXEL_HEIGHT (f), 1));
+
   if (EQ (visibility, Qicon))
     gpui_iconify_frame (f);
   else if (!NILP (visibility))
@@ -959,13 +1131,13 @@ frame_parm_handler gpui_frame_parm_handlers[] =
     NULL, /* sticky */
     NULL, /* tool-bar-position */
     NULL, /* inhibit-double-buffering */
-    NULL, /* undecorated */
-    NULL, /* parent-frame */
-    NULL, /* skip-taskbar */
-    NULL, /* no-focus-on-map */
-    NULL, /* no-accept-focus */
-    NULL, /* z-group */
-    NULL, /* override-redirect */
+    gpui_set_undecorated,
+    gpui_set_parent_frame,
+    gpui_set_skip_taskbar,
+    gpui_set_no_focus_on_map,
+    gpui_set_no_accept_focus,
+    gpui_set_z_group,
+    gpui_set_override_redirect,
     gui_set_no_special_glyphs,
     gui_set_alpha_background,
     gui_set_borders_respect_alpha_background,
