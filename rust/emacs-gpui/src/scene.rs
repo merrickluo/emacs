@@ -366,16 +366,12 @@ impl WindowScene {
         if batch.is_empty() {
             return;
         }
-        let fill_rects: Vec<(i32, i32, i32, i32)> = batch
-            .iter()
-            .filter_map(|op| match op {
-                SceneOp::FillRect { .. } => {
-                    let b = op.effective_bounds();
-                    (b.2 > 0 && b.3 > 0).then_some(b)
-                }
-                _ => None,
-            })
-            .collect();
+        let mut fill_rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for op in batch.iter() {
+            if matches!(op, SceneOp::FillRect { .. }) {
+                push_coverage_rect(&mut fill_rects, op.effective_bounds());
+            }
+        }
 
         if !fill_rects.is_empty() {
             existing.retain(|op| !is_occluded_by_any(op.effective_bounds(), &fill_rects));
@@ -413,19 +409,23 @@ impl WindowScene {
         let dy = dst_y - src_y;
 
         let dst_bounds = (dst_x, dst_y, w, h);
-        let copied: Vec<SceneOp> = existing
-            .iter()
-            .filter_map(|op| {
-                let translated = op.translated_clipped(src, dx, dy)?;
-                if let SceneOp::FillRect { color_rgb, .. } = &translated
-                    && *color_rgb == bg_rgb
-                    && rect_contains(dst_bounds, translated.effective_bounds())
-                {
-                    return None;
-                }
-                Some(translated)
-            })
-            .collect();
+        let mut copied: Vec<SceneOp> = Vec::new();
+        let mut copied_bounds: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for op in existing.iter() {
+            let Some(translated) = op.translated_clipped(src, dx, dy) else {
+                continue;
+            };
+            let tb = translated.effective_bounds();
+            if let SceneOp::FillRect { color_rgb, .. } = &translated
+                && *color_rgb == bg_rgb
+                && rect_contains(dst_bounds, tb)
+                && !copied_bounds.iter().any(|&prev| rects_intersect(prev, tb))
+            {
+                continue;
+            }
+            copied_bounds.push(tb);
+            copied.push(translated);
+        }
 
         existing.retain(|op| !rect_contains(dst_bounds, op.effective_bounds()));
         existing.push(SceneOp::FillRect {
@@ -450,6 +450,59 @@ fn rect_contains(outer: (i32, i32, i32, i32), inner: (i32, i32, i32, i32)) -> bo
         && inner.1 + inner.3 <= outer.1 + outer.3
 }
 
+fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.2 > 0
+        && a.3 > 0
+        && b.2 > 0
+        && b.3 > 0
+        && a.0 < b.0 + b.2
+        && b.0 < a.0 + a.2
+        && a.1 < b.1 + b.3
+        && b.1 < a.1 + a.3
+}
+
+fn try_union_rect(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    if a.2 <= 0 || a.3 <= 0 || b.2 <= 0 || b.3 <= 0 {
+        return None;
+    }
+    if a.1 == b.1 && a.3 == b.3 && a.0 <= b.0 + b.2 && b.0 <= a.0 + a.2 {
+        let x0 = a.0.min(b.0);
+        let x1 = (a.0 + a.2).max(b.0 + b.2);
+        return Some((x0, a.1, x1 - x0, a.3));
+    }
+    if a.0 == b.0 && a.2 == b.2 && a.1 <= b.1 + b.3 && b.1 <= a.1 + a.3 {
+        let y0 = a.1.min(b.1);
+        let y1 = (a.1 + a.3).max(b.1 + b.3);
+        return Some((a.0, y0, a.2, y1 - y0));
+    }
+    None
+}
+
+fn push_coverage_rect(rects: &mut Vec<(i32, i32, i32, i32)>, mut r: (i32, i32, i32, i32)) {
+    if r.2 <= 0 || r.3 <= 0 {
+        return;
+    }
+    loop {
+        let mut merged_idx = None;
+        for (i, &existing) in rects.iter().enumerate() {
+            if let Some(u) = try_union_rect(existing, r) {
+                r = u;
+                merged_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = merged_idx {
+            rects.swap_remove(i);
+        } else {
+            rects.push(r);
+            break;
+        }
+    }
+}
+
 fn is_occluded_by_any(bounds: (i32, i32, i32, i32), fills: &[(i32, i32, i32, i32)]) -> bool {
     fills.iter().any(|&f| rect_contains(f, bounds))
 }
@@ -465,7 +518,7 @@ fn compact_occluded_ops(ops: &mut Vec<SceneOp>) {
             continue;
         }
         if matches!(ops[i], SceneOp::FillRect { .. }) && bounds.2 > 0 && bounds.3 > 0 {
-            later_fills.push(bounds);
+            push_coverage_rect(&mut later_fills, bounds);
         }
     }
 
@@ -1322,6 +1375,104 @@ mod tests {
             scene.ops.len() < 150,
             "expected bounded scene ops after 30 scrolls, got {}",
             scene.ops.len()
+        );
+    }
+
+    #[test]
+    fn flush_batch_prunes_wide_text_covered_by_split_row_fills() {
+        let mut scene = WindowScene::default();
+        let font = gpui::font("DejaVu Sans Mono");
+        scene.apply_commit(
+            false,
+            vec![SceneOp::TextRun {
+                x: 10,
+                y: 20,
+                w: 490,
+                h: 20,
+                baseline_y: 35,
+                color_rgb: 0x000000,
+                font,
+                font_size: 14.0,
+                force_width: Some(8.0),
+                text: "wide old C function signature spanning split fills".to_string(),
+                clip: None,
+            }],
+        );
+        scene.apply_commit(
+            false,
+            vec![
+                fill_op(0, 20, 250, 20, 0xffffff),
+                fill_op(250, 20, 350, 20, 0xffffff),
+            ],
+        );
+        assert!(
+            !scene
+                .ops
+                .iter()
+                .any(|op| matches!(op, SceneOp::TextRun { .. })),
+            "split FillRects covering row should prune spanned old TextRun"
+        );
+    }
+
+    #[test]
+    fn copy_rect_preserves_bg_fill_that_erases_earlier_op() {
+        let mut scene = WindowScene::default();
+        let font = gpui::font("DejaVu Sans Mono");
+        scene.apply_commit(
+            false,
+            vec![
+                SceneOp::TextRun {
+                    x: 10,
+                    y: 20,
+                    w: 90,
+                    h: 24,
+                    baseline_y: 38,
+                    color_rgb: 0xff0000,
+                    font,
+                    font_size: 14.0,
+                    force_width: Some(8.0),
+                    text: "old".to_string(),
+                    clip: None,
+                },
+                // Shorter height (20 < 24) so flush_batch does not prune the TextRun,
+                // yet it still sits on top of the TextRun in draw order.
+                fill_op(0, 22, 200, 20, 0xffffff),
+            ],
+        );
+
+        scene.apply_commit(
+            false,
+            vec![SceneOp::CopyRect {
+                src_x: 0,
+                src_y: 20,
+                dst_x: 0,
+                dst_y: 60,
+                w: 300,
+                h: 40,
+                bg_rgb: 0xffffff,
+            }],
+        );
+
+        let text_idx = scene
+            .ops
+            .iter()
+            .position(|op| matches!(op, SceneOp::TextRun { .. }));
+        let eraser_idx = scene.ops.iter().rposition(|op| {
+            matches!(
+                op,
+                SceneOp::FillRect {
+                    x: 0,
+                    y: 62,
+                    w: 200,
+                    h: 20,
+                    color_rgb: 0xffffff,
+                    ..
+                }
+            )
+        });
+        assert!(
+            matches!((text_idx, eraser_idx), (Some(ti), Some(ei)) if ei > ti),
+            "erasing FillRect over earlier TextRun must remain after CopyRect"
         );
     }
 }
