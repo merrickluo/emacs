@@ -1,3 +1,15 @@
+DISCLAIMER: This fork adds an experimental GPUI (Rust) graphical
+frontend to GNU Emacs.  It was created with an AI assistant as a
+personal experiment and is not an official GNU Emacs release or a
+supported project.
+
+You can install or run it directly with Nix:
+
+  nix profile install github:merrickluo/emacs/feature/gpui
+  nix run github:merrickluo/emacs/feature/gpui
+
+----------------------------------------------------------------------
+
 Copyright (C) 2001-2026 Free Software Foundation, Inc.
 See the end of the file for license conditions.
 

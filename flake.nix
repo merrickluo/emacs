@@ -1,5 +1,5 @@
 {
-  description = "Development shell for Emacs with GPUI (Rust) frontend";
+  description = "GNU Emacs with an experimental GPUI (Rust) frontend";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -15,6 +15,27 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
+      packages = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          emacs-gpui = pkgs.callPackage ./nix/package.nix { src = self; };
+        in
+        {
+          inherit emacs-gpui;
+          default = emacs-gpui;
+        });
+
+      apps = forAllSystems (system: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/emacs";
+        };
+      });
+
+      overlays.default = final: _prev: {
+        emacs-gpui = final.callPackage ./nix/package.nix { src = self; };
+      };
+
       devShells = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };

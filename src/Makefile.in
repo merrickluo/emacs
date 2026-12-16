@@ -712,7 +712,7 @@ GPUI_RUST_SRCS = $(wildcard $(top_srcdir)/rust/emacs-gpui/Cargo.toml \
   $(top_srcdir)/rust/emacs-gpui/src/*/*.rs)
 GPUI_RUST_DIR = $(abs_top_srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)
 GPUI_RUST_LIB = $(top_srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)/libemacs_gpui.so
-GPUI_RUST_LINK = -L$(GPUI_RUST_DIR) -Wl,-rpath,$(GPUI_RUST_DIR) -Wl,-rpath,'$$ORIGIN/../rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)' -lemacs_gpui
+GPUI_RUST_LINK = -L$(GPUI_RUST_DIR) -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,$(GPUI_RUST_DIR) -Wl,-rpath,'$$ORIGIN/../rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)' -lemacs_gpui
 $(GPUI_RUST_LIB): $(GPUI_RUST_SRCS)
 	$(CARGO) build --manifest-path $(GPUI_CARGO_MANIFEST) --lib $(GPUI_CARGO_FLAGS)
 	@touch -c $@

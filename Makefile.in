@@ -111,6 +111,8 @@ USE_STARTUP_NOTIFICATION = @USE_STARTUP_NOTIFICATION@
 HAVE_NATIVE_COMP = @HAVE_NATIVE_COMP@
 HAVE_BE_APP = @HAVE_BE_APP@
 HAVE_PGTK = @HAVE_PGTK@
+HAVE_GPUI = @HAVE_GPUI@
+GPUI_CARGO_PROFILE ?= release
 HAVE_GSETTINGS = @HAVE_GSETTINGS@
 
 ANDROID = @ANDROID@
@@ -625,6 +627,10 @@ ifeq (${ns_self_contained},no)
 	${INSTALL_PROGRAM} $(INSTALL_STRIP) src/emacs${EXEEXT} "$(DESTDIR)${bindir}/$(EMACSFULL)"
 ifeq (${HAVE_BE_APP},yes)
 	${INSTALL_PROGRAM} $(INSTALL_STRIP) src/Emacs "$(DESTDIR)${prefix}/apps/Emacs"
+endif
+ifeq (${HAVE_GPUI},yes)
+	umask 022; ${MKDIR_P} "$(DESTDIR)${libdir}"
+	${INSTALL_PROGRAM} $(INSTALL_STRIP) $(srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)/libemacs_gpui.so "$(DESTDIR)${libdir}/libemacs_gpui.so"
 endif
 ifeq (${DUMPING},pdumper)
 ifeq (${HAVE_BE_APP},yes)
