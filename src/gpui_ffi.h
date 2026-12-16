@@ -166,17 +166,52 @@ struct gpui_draw_op
   uint64_t image_id;
 };
 
+struct gpui_window_config
+{
+  int32_t x;
+  int32_t y;
+  int32_t width;
+  int32_t height;
+  uint32_t bg_rgb;
+  uint32_t border_rgb;
+  int32_t border_width;
+  uint64_t parent_window_id;
+  const char *title;
+  uint8_t undecorated;
+  uint8_t no_accept_focus;
+  uint8_t no_focus_on_map;
+  uint8_t visible;
+  int8_t z_group;          /* -1 = below, 0 = none, 1 = above */
+  uint8_t override_redirect;
+  uint8_t _pad[2];
+};
+
 extern uint32_t gpui_abi_version (void);
 extern int gpui_rust_init_ipc (void);
 extern void gpui_rust_run_app (void);
 extern bool gpui_rust_wait_ready (uint32_t timeout_ms);
 extern uint64_t gpui_rust_create_window (int32_t width, int32_t height,
                                          const char *title, uint32_t bg_rgb);
+extern uint64_t gpui_rust_create_window_ex (const struct gpui_window_config *cfg);
 extern void gpui_rust_destroy_window (uint64_t window_id);
 extern void gpui_rust_set_window_title (uint64_t window_id, const char *title);
 extern void gpui_rust_set_window_bg (uint64_t window_id, uint32_t bg_rgb);
 extern void gpui_rust_resize_window (uint64_t window_id,
                                      int32_t width, int32_t height);
+extern void gpui_rust_set_window_position (uint64_t window_id,
+                                           int32_t x, int32_t y);
+extern void gpui_rust_set_window_visible (uint64_t window_id, bool visible);
+extern void gpui_rust_iconify_window (uint64_t window_id);
+extern void gpui_rust_set_window_decorations (uint64_t window_id,
+                                              bool undecorated);
+extern void gpui_rust_raise_lower_window (uint64_t window_id, bool raise);
+extern void gpui_rust_set_window_z_group (uint64_t window_id, int8_t z_group);
+extern void gpui_rust_set_window_border (uint64_t window_id,
+                                         int32_t border_width,
+                                         uint32_t border_rgb);
+extern void gpui_rust_reparent_window (uint64_t window_id,
+                                       uint64_t new_parent_window_id,
+                                       int32_t x, int32_t y);
 extern void gpui_rust_focus_window (uint64_t window_id);
 extern void gpui_rust_set_window_cursor (uint64_t window_id,
                                          uint32_t cursor_style);

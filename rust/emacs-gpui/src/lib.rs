@@ -11,19 +11,20 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, ClipboardItem, Context, CursorStyle, DisplayId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, ParentElement, Pixels, Point, QuitMode, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Styled, Subscription, TextSystem, TitlebarOptions, TouchPhase, UTF16Selection,
-    Window, WindowBounds, WindowHandle, WindowOptions, canvas, div, point, px, rgb, size,
+    App, AppContext, AsyncApp, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle,
+    DisplayId, Edges, ElementInputHandler, EntityInputHandler, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, ParentElement, Pixels, Point, QuitMode, Render,
+    RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription, TextSystem, TitlebarOptions,
+    TouchPhase, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
+    WindowOptions, canvas, div, fill, point, px, quad, rgb, size, transparent_black,
 };
 
 use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
 use scene::{
     ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_FRINGE, GPUI_OP_IMAGE,
     GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE, GpuiDrawOp, SceneOp, WindowScene,
-    paint_scene, sanitize_line_text,
+    paint_scene_offset, sanitize_line_text,
 };
 
 pub const GPUI_EVENT_NONE: u32 = 0;
@@ -121,13 +122,61 @@ struct CachedMonitor {
     info: GpuiMonitorInfo,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuiWindowConfig {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub bg_rgb: u32,
+    pub border_rgb: u32,
+    pub border_width: i32,
+    pub parent_window_id: u64,
+    pub title: *const c_char,
+    pub undecorated: u8,
+    pub no_accept_focus: u8,
+    pub no_focus_on_map: u8,
+    pub visible: u8,
+    pub z_group: i8,
+    pub override_redirect: u8,
+    pub _pad: [u8; 2],
+}
+
+#[derive(Clone)]
+struct ChildFrameState {
+    window_id: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    bg_rgb: u32,
+    border_rgb: u32,
+    border_width: i32,
+    visible: bool,
+    z_group: i8,
+    cursor_style: CursorStyle,
+    scene: WindowScene,
+}
+
 enum GpuiCommand {
     CreateWindow {
         window_id: u64,
+        x: i32,
+        y: i32,
         width: i32,
         height: i32,
         title: String,
         bg_rgb: u32,
+        border_rgb: u32,
+        border_width: i32,
+        parent_window_id: u64,
+        undecorated: bool,
+        no_accept_focus: bool,
+        no_focus_on_map: bool,
+        visible: bool,
+        z_group: i8,
+        override_redirect: bool,
     },
     DestroyWindow {
         window_id: u64,
@@ -144,6 +193,41 @@ enum GpuiCommand {
         window_id: u64,
         width: i32,
         height: i32,
+    },
+    SetPosition {
+        window_id: u64,
+        x: i32,
+        y: i32,
+    },
+    SetVisible {
+        window_id: u64,
+        visible: bool,
+    },
+    IconifyWindow {
+        window_id: u64,
+    },
+    SetDecorations {
+        window_id: u64,
+        undecorated: bool,
+    },
+    RaiseLower {
+        window_id: u64,
+        raise: bool,
+    },
+    SetZGroup {
+        window_id: u64,
+        z_group: i8,
+    },
+    SetBorder {
+        window_id: u64,
+        border_width: i32,
+        border_rgb: u32,
+    },
+    ReparentWindow {
+        window_id: u64,
+        new_parent_window_id: u64,
+        x: i32,
+        y: i32,
     },
     FocusWindow {
         window_id: u64,
@@ -449,12 +533,44 @@ struct EmacsWindowView {
     window_id: u64,
     bg_rgb: u32,
     cursor_style: CursorStyle,
+    hovered_child_cursor: Option<CursorStyle>,
     last_scale_factor: f32,
     marked_text: String,
     ime_cursor_rect: Bounds<Pixels>,
     focus_handle: FocusHandle,
     scene: WindowScene,
+    child_frames: Vec<ChildFrameState>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn hit_test_children(
+    parent_id: u64,
+    children: &[ChildFrameState],
+    x: i32,
+    y: i32,
+) -> (u64, i32, i32, Option<CursorStyle>) {
+    for child in children.iter().rev() {
+        if child.visible
+            && x >= child.x
+            && x < child.x + child.width
+            && y >= child.y
+            && y < child.y + child.height
+        {
+            return (child.window_id, x - child.x, y - child.y, Some(child.cursor_style));
+        }
+    }
+    (parent_id, x, y, None)
+}
+
+impl EmacsWindowView {
+    fn hit_test(&self, pos: Point<Pixels>) -> (u64, i32, i32, Option<CursorStyle>) {
+        let (x, y) = px_coord(pos);
+        hit_test_children(self.window_id, &self.child_frames, x, y)
+    }
+
+    fn sort_children(&mut self) {
+        self.child_frames.sort_by_key(|c| c.z_group);
+    }
 }
 
 impl EntityInputHandler for EmacsWindowView {
@@ -585,11 +701,11 @@ impl EntityInputHandler for EmacsWindowView {
 fn push_mouse_button_event(
     window_id: u64,
     button: MouseButton,
-    position: Point<Pixels>,
+    x: i32,
+    y: i32,
     modifiers: &Modifiers,
     pressed: bool,
 ) {
-    let (x, y) = px_coord(position);
     push_event(GpuiEvent {
         kind: GPUI_EVENT_MOUSE_BUTTON,
         code: mouse_button_to_emacs(button),
@@ -606,6 +722,33 @@ impl Render for EmacsWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_id = self.window_id;
         let ops = self.scene.ops.clone();
+        let child_snapshots: Vec<(
+            i32,
+            i32,
+            i32,
+            i32,
+            u32,
+            u32,
+            i32,
+            std::rc::Rc<Vec<SceneOp>>,
+        )> = self
+            .child_frames
+            .iter()
+            .filter(|c| c.visible && c.width > 0 && c.height > 0)
+            .map(|c| {
+                (
+                    c.x,
+                    c.y,
+                    c.width,
+                    c.height,
+                    c.bg_rgb,
+                    c.border_rgb,
+                    c.border_width,
+                    c.scene.ops.clone(),
+                )
+            })
+            .collect();
+
         let sf = window.scale_factor();
         if (sf - self.last_scale_factor).abs() > 0.001 {
             self.last_scale_factor = sf;
@@ -620,13 +763,14 @@ impl Render for EmacsWindowView {
 
         let input_focus = self.focus_handle.clone();
         let entity = cx.entity().clone();
+        let effective_cursor = self.hovered_child_cursor.unwrap_or(self.cursor_style);
 
         let mut root = div()
             .id(("emacs-gpui-frame", window_id))
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(rgb(self.bg_rgb))
-            .cursor(self.cursor_style)
+            .cursor(effective_cursor)
             .child(
                 canvas(
                     |_, _, _| (),
@@ -636,7 +780,38 @@ impl Render for EmacsWindowView {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
-                        paint_scene(&ops, window);
+                        paint_scene_offset(&ops, 0, 0, None, window);
+                        for (cx_pos, cy_pos, cw, ch, cbg, cborder_rgb, cborder_w, cops) in
+                            &child_snapshots
+                        {
+                            let child_bounds = Bounds::new(
+                                point(px(*cx_pos as f32), px(*cy_pos as f32)),
+                                size(px(*cw as f32), px(*ch as f32)),
+                            );
+                            window.paint_quad(fill(child_bounds, rgb(*cbg)));
+                            paint_scene_offset(
+                                cops,
+                                *cx_pos,
+                                *cy_pos,
+                                Some(ClipRect {
+                                    x: *cx_pos,
+                                    y: *cy_pos,
+                                    w: *cw,
+                                    h: *ch,
+                                }),
+                                window,
+                            );
+                            if *cborder_w > 0 {
+                                window.paint_quad(quad(
+                                    child_bounds,
+                                    Corners::default(),
+                                    transparent_black(),
+                                    Edges::all(px(*cborder_w as f32)),
+                                    rgb(*cborder_rgb),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        }
                     },
                 )
                 .size_full(),
@@ -655,35 +830,44 @@ impl Render for EmacsWindowView {
                     cx.stop_propagation();
                 }
             }))
-            .on_any_mouse_down(cx.listener(move |_this, event: &MouseDownEvent, _window, _cx| {
+            .on_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _window, _cx| {
+                let (target_id, x, y, _) = this.hit_test(event.position);
                 push_mouse_button_event(
-                    window_id,
+                    target_id,
                     event.button,
-                    event.position,
+                    x,
+                    y,
                     &event.modifiers,
                     true,
                 );
             }))
-            .on_mouse_move(cx.listener(move |_this, event: &MouseMoveEvent, _window, _cx| {
-                let (x, y) = px_coord(event.position);
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
+                let (target_id, x, y, child_cursor) = this.hit_test(event.position);
+                if child_cursor != this.hovered_child_cursor {
+                    this.hovered_child_cursor = child_cursor;
+                    cx.notify();
+                }
                 push_event(GpuiEvent {
                     kind: GPUI_EVENT_MOUSE_MOVE,
                     modifiers: modifiers_to_bits(&event.modifiers),
-                    window_id,
+                    window_id: target_id,
                     width: x,
                     height: y,
                     ..Default::default()
                 });
             }))
-            .on_mouse_exit(cx.listener(move |_this, _event, _window, _cx| {
+            .on_mouse_exit(cx.listener(move |this, _event, _window, cx| {
+                if this.hovered_child_cursor.take().is_some() {
+                    cx.notify();
+                }
                 push_event(GpuiEvent {
                     kind: GPUI_EVENT_MOUSE_EXIT,
                     window_id,
                     ..Default::default()
                 });
             }))
-            .on_scroll(cx.listener(move |_this, event: &ScrollEvent, _window, _cx| {
-                let (x, y) = px_coord(event.position);
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, _cx| {
+                let (target_id, x, y, _) = this.hit_test(event.position);
                 let (scroll_precise, dx, dy) = match event.delta {
                     ScrollDelta::Pixels(p) => {
                         (1u8, f64::from(f32::from(p.x)), f64::from(f32::from(p.y)))
@@ -695,7 +879,7 @@ impl Render for EmacsWindowView {
                         kind: GPUI_EVENT_SCROLL,
                         modifiers: modifiers_to_bits(&event.modifiers),
                         scroll_precise,
-                        window_id,
+                        window_id: target_id,
                         width: x,
                         height: y,
                         delta_x: dx,
@@ -706,7 +890,7 @@ impl Render for EmacsWindowView {
                 if event.touch_phase == TouchPhase::Ended {
                     push_event(GpuiEvent {
                         kind: GPUI_EVENT_TOUCH_END,
-                        window_id,
+                        window_id: target_id,
                         width: x,
                         height: y,
                         ..Default::default()
@@ -723,11 +907,13 @@ impl Render for EmacsWindowView {
         ] {
             root = root.on_mouse_up(
                 button,
-                cx.listener(move |_this, event: &MouseUpEvent, _window, _cx| {
+                cx.listener(move |this, event: &MouseUpEvent, _window, _cx| {
+                    let (target_id, x, y, _) = this.hit_test(event.position);
                     push_mouse_button_event(
-                        window_id,
+                        target_id,
                         event.button,
-                        event.position,
+                        x,
+                        y,
                         &event.modifiers,
                         false,
                     );
@@ -737,11 +923,13 @@ impl Render for EmacsWindowView {
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             root = root.on_mouse_up_out(
                 button,
-                cx.listener(move |_this, event: &MouseUpEvent, _window, _cx| {
+                cx.listener(move |this, event: &MouseUpEvent, _window, _cx| {
+                    let (target_id, x, y, _) = this.hit_test(event.position);
                     push_mouse_button_event(
-                        window_id,
+                        target_id,
                         event.button,
-                        event.position,
+                        x,
+                        y,
                         &event.modifiers,
                         false,
                     );
@@ -863,35 +1051,118 @@ pub fn translate_keystroke(keystroke: &Keystroke) -> Option<(u32, u32, u8)> {
     None
 }
 
+fn resolve_top_parent(child_to_parent: &HashMap<u64, u64>, mut id: u64) -> u64 {
+    let mut depth = 0;
+    while let Some(&parent) = child_to_parent.get(&id) {
+        if parent == id || depth > 32 {
+            break;
+        }
+        id = parent;
+        depth += 1;
+    }
+    id
+}
+
 async fn handle_commands(
     cmd_rx: async_channel::Receiver<GpuiCommand>,
     cx: &mut AsyncApp,
 ) {
     let mut windows: HashMap<u64, WindowHandle<EmacsWindowView>> = HashMap::new();
+    let mut child_to_parent: HashMap<u64, u64> = HashMap::new();
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
             GpuiCommand::CreateWindow {
                 window_id,
+                x,
+                y,
                 width,
                 height,
                 title,
                 bg_rgb,
+                border_rgb,
+                border_width,
+                parent_window_id,
+                undecorated,
+                no_accept_focus,
+                no_focus_on_map,
+                visible,
+                z_group,
+                override_redirect,
             } => {
+                if parent_window_id != 0 {
+                    let top_id = resolve_top_parent(&child_to_parent, parent_window_id);
+                    if let Some(handle) = windows.get(&top_id) {
+                        let parent_sf = runtime()
+                            .and_then(|rt| {
+                                rt.window_scales
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| m.get(&top_id).copied())
+                            })
+                            .unwrap_or(1.0);
+                        if let Some(rt) = runtime()
+                            && let Ok(mut scales) = rt.window_scales.lock()
+                        {
+                            scales.insert(window_id, parent_sf);
+                        }
+                        let _ = handle.update(cx, |view, _, cx| {
+                            view.child_frames.push(ChildFrameState {
+                                window_id,
+                                x,
+                                y,
+                                width: width.max(1),
+                                height: height.max(1),
+                                bg_rgb,
+                                border_rgb,
+                                border_width: border_width.max(0),
+                                visible,
+                                z_group,
+                                cursor_style: CursorStyle::Arrow,
+                                scene: WindowScene::default(),
+                            });
+                            view.sort_children();
+                            cx.notify();
+                        });
+                        child_to_parent.insert(window_id, top_id);
+                    }
+                    continue;
+                }
+
                 let w = (width.max(100)) as f32;
                 let h = (height.max(80)) as f32;
                 let title_str: gpui::SharedString = title.into();
+                let kind = if override_redirect || z_group > 0 {
+                    WindowKind::Floating
+                } else {
+                    WindowKind::Normal
+                };
+                let window_decorations = Some(if undecorated {
+                    WindowDecorations::Client
+                } else {
+                    WindowDecorations::Server
+                });
+                let titlebar = if undecorated {
+                    None
+                } else {
+                    Some(TitlebarOptions {
+                        title: Some(title_str),
+                        ..Default::default()
+                    })
+                };
+                let should_focus = !no_accept_focus && !no_focus_on_map && visible;
+
                 let open_task = cx.update(|cx| {
                     let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
                     cx.open_window(
                         WindowOptions {
                             window_bounds: Some(WindowBounds::Windowed(bounds)),
-                            titlebar: Some(TitlebarOptions {
-                                title: Some(title_str),
-                                ..Default::default()
-                            }),
-                            focus: true,
-                            show: true,
+                            titlebar,
+                            focus: should_focus,
+                            show: visible,
+                            kind,
+                            app_id: Some("emacs".to_string()),
+                            window_decorations,
                             ..Default::default()
                         },
                         move |window, cx| {
@@ -905,7 +1176,9 @@ async fn handle_commands(
                             });
 
                             let focus_handle = cx.focus_handle();
-                            window.focus(&focus_handle, cx);
+                            if should_focus {
+                                window.focus(&focus_handle, cx);
+                            }
                             let initial_sf = window.scale_factor();
                             update_window_scale(window_id, window, cx);
                             refresh_monitors(cx);
@@ -954,6 +1227,7 @@ async fn handle_commands(
                                     window_id,
                                     bg_rgb,
                                     cursor_style: CursorStyle::Arrow,
+                                    hovered_child_cursor: None,
                                     last_scale_factor: initial_sf,
                                     marked_text: String::new(),
                                     ime_cursor_rect: Bounds::new(
@@ -962,6 +1236,7 @@ async fn handle_commands(
                                     ),
                                     focus_handle,
                                     scene: WindowScene::default(),
+                                    child_frames: Vec::new(),
                                     _subscriptions: vec![bounds_sub, active_sub],
                                 }
                             })
@@ -972,13 +1247,15 @@ async fn handle_commands(
 
                 if let Ok(handle) = result {
                     windows.insert(window_id, handle);
-                    let _ = cx.update(|cx| cx.activate(true));
-                    push_event(GpuiEvent {
-                        kind: GPUI_EVENT_FOCUS,
-                        window_id,
-                        focused: 1,
-                        ..Default::default()
-                    });
+                    if should_focus {
+                        let _ = cx.update(|cx| cx.activate(true));
+                        push_event(GpuiEvent {
+                            kind: GPUI_EVENT_FOCUS,
+                            window_id,
+                            focused: 1,
+                            ..Default::default()
+                        });
+                    }
                 }
             }
             GpuiCommand::DestroyWindow { window_id } => {
@@ -987,7 +1264,15 @@ async fn handle_commands(
                 {
                     scales.remove(&window_id);
                 }
-                if let Some(handle) = windows.remove(&window_id) {
+                if let Some(top_id) = child_to_parent.remove(&window_id) {
+                    if let Some(handle) = windows.get(&top_id) {
+                        let _ = handle.update(cx, |view, _, cx| {
+                            view.child_frames.retain(|c| c.window_id != window_id);
+                            cx.notify();
+                        });
+                    }
+                } else if let Some(handle) = windows.remove(&window_id) {
+                    child_to_parent.retain(|_, &mut p| p != window_id);
                     let _ = handle.update(cx, |_, window, _| {
                         window.remove_window();
                     });
@@ -1006,6 +1291,17 @@ async fn handle_commands(
                         view.bg_rgb = bg_rgb;
                         cx.notify();
                     });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.bg_rgb = bg_rgb;
+                            cx.notify();
+                        }
+                    });
                 }
             }
             GpuiCommand::ResizeWindow {
@@ -1019,10 +1315,198 @@ async fn handle_commands(
                     let _ = handle.update(cx, |_, window, _| {
                         window.resize(size(px(w), px(h)));
                     });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.width = width.max(1);
+                            child.height = height.max(1);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::SetPosition { window_id, x, y } => {
+                if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.x = x;
+                            child.y = y;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::SetVisible { window_id, visible } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    if visible {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    }
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.visible = visible;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::IconifyWindow { window_id } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.minimize_window();
+                    });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.visible = false;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::SetDecorations {
+                window_id,
+                undecorated,
+            } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    let dec = if undecorated {
+                        WindowDecorations::Client
+                    } else {
+                        WindowDecorations::Server
+                    };
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.request_decorations(dec);
+                    });
+                }
+            }
+            GpuiCommand::RaiseLower { window_id, raise } => {
+                if let Some(handle) = windows.get(&window_id) {
+                    if raise {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    }
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(idx) =
+                            view.child_frames.iter().position(|c| c.window_id == window_id)
+                        {
+                            let child = view.child_frames.remove(idx);
+                            if raise {
+                                view.child_frames.push(child);
+                            } else {
+                                view.child_frames.insert(0, child);
+                            }
+                            view.sort_children();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::SetZGroup { window_id, z_group } => {
+                if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.z_group = z_group;
+                            view.sort_children();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::SetBorder {
+                window_id,
+                border_width,
+                border_rgb,
+            } => {
+                if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.border_width = border_width.max(0);
+                            child.border_rgb = border_rgb;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            GpuiCommand::ReparentWindow {
+                window_id,
+                new_parent_window_id,
+                x,
+                y,
+            } => {
+                if new_parent_window_id != 0
+                    && let Some(&old_top) = child_to_parent.get(&window_id)
+                {
+                    let new_top = resolve_top_parent(&child_to_parent, new_parent_window_id);
+                    if old_top == new_top {
+                        if let Some(handle) = windows.get(&old_top) {
+                            let _ = handle.update(cx, |view, _, cx| {
+                                if let Some(child) =
+                                    view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                                {
+                                    child.x = x;
+                                    child.y = y;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    } else if let Some(old_handle) = windows.get(&old_top) {
+                        let mut extracted: Option<ChildFrameState> = None;
+                        let _ = old_handle.update(cx, |view, _, cx| {
+                            if let Some(idx) =
+                                view.child_frames.iter().position(|c| c.window_id == window_id)
+                            {
+                                extracted = Some(view.child_frames.remove(idx));
+                                cx.notify();
+                            }
+                        });
+                        if let Some(mut child) = extracted
+                            && let Some(new_handle) = windows.get(&new_top)
+                        {
+                            child.x = x;
+                            child.y = y;
+                            let _ = new_handle.update(cx, |view, _, cx| {
+                                view.child_frames.push(child);
+                                view.sort_children();
+                                cx.notify();
+                            });
+                            child_to_parent.insert(window_id, new_top);
+                        }
+                    }
                 }
             }
             GpuiCommand::FocusWindow { window_id } => {
-                if let Some(handle) = windows.get(&window_id) {
+                let target_id = resolve_top_parent(&child_to_parent, window_id);
+                if let Some(handle) = windows.get(&target_id) {
                     let _ = handle.update(cx, |view, window, cx| {
                         window.activate_window();
                         window.focus(&view.focus_handle, cx);
@@ -1034,11 +1518,22 @@ async fn handle_commands(
                 window_id,
                 cursor_style,
             } => {
+                let style = cursor_style_from_ffi(cursor_style);
                 if let Some(handle) = windows.get(&window_id) {
-                    let style = cursor_style_from_ffi(cursor_style);
                     let _ = handle.update(cx, |view, _, cx| {
                         if view.cursor_style != style {
                             view.cursor_style = style;
+                            cx.notify();
+                        }
+                    });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            child.cursor_style = style;
                             cx.notify();
                         }
                     });
@@ -1057,6 +1552,20 @@ async fn handle_commands(
                         }
                         view.scene.apply_commit(clear_all, ops);
                         cx.notify();
+                    });
+                } else if let Some(&top_id) = child_to_parent.get(&window_id)
+                    && let Some(handle) = windows.get(&top_id)
+                {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        if let Some(child) =
+                            view.child_frames.iter_mut().find(|c| c.window_id == window_id)
+                        {
+                            if clear_all {
+                                child.bg_rgb = clear_bg_rgb;
+                            }
+                            child.scene.apply_commit(clear_all, ops);
+                            cx.notify();
+                        }
                     });
                 }
             }
@@ -1239,7 +1748,41 @@ pub extern "C" fn gpui_rust_wait_ready(timeout_ms: u32) -> bool {
     true
 }
 
-/// Queue creation of a GPUI window and return its assigned window ID (> 0).
+/// Queue creation of a GPUI window (or embedded child frame) and return its
+/// assigned window ID (> 0).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_create_window_ex(cfg: *const GpuiWindowConfig) -> u64 {
+    if cfg.is_null() {
+        return 0;
+    }
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let c = unsafe { *cfg };
+    let window_id = rt.next_window_id.fetch_add(1, Ordering::Relaxed);
+    let title = cstr_to_string(c.title, "Emacs");
+    let _ = rt.cmd_tx.send_blocking(GpuiCommand::CreateWindow {
+        window_id,
+        x: c.x,
+        y: c.y,
+        width: c.width,
+        height: c.height,
+        title,
+        bg_rgb: c.bg_rgb,
+        border_rgb: c.border_rgb,
+        border_width: c.border_width,
+        parent_window_id: c.parent_window_id,
+        undecorated: c.undecorated != 0,
+        no_accept_focus: c.no_accept_focus != 0,
+        no_focus_on_map: c.no_focus_on_map != 0,
+        visible: c.visible != 0,
+        z_group: c.z_group,
+        override_redirect: c.override_redirect != 0,
+    });
+    window_id
+}
+
+/// Queue creation of a top-level GPUI window and return its assigned window ID (> 0).
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_create_window(
     width: i32,
@@ -1247,19 +1790,25 @@ pub extern "C" fn gpui_rust_create_window(
     title: *const c_char,
     bg_rgb: u32,
 ) -> u64 {
-    let Some(rt) = runtime() else {
-        return 0;
-    };
-    let window_id = rt.next_window_id.fetch_add(1, Ordering::Relaxed);
-    let title = cstr_to_string(title, "Emacs");
-    let _ = rt.cmd_tx.send_blocking(GpuiCommand::CreateWindow {
-        window_id,
+    let cfg = GpuiWindowConfig {
+        x: 0,
+        y: 0,
         width,
         height,
-        title,
         bg_rgb,
-    });
-    window_id
+        border_rgb: 0,
+        border_width: 0,
+        parent_window_id: 0,
+        title,
+        undecorated: 0,
+        no_accept_focus: 0,
+        no_focus_on_map: 0,
+        visible: 1,
+        z_group: 0,
+        override_redirect: 0,
+        _pad: [0; 2],
+    };
+    gpui_rust_create_window_ex(&cfg)
 }
 
 #[unsafe(no_mangle)]
@@ -1297,6 +1846,93 @@ pub extern "C" fn gpui_rust_resize_window(window_id: u64, width: i32, height: i3
             window_id,
             width,
             height,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_position(window_id: u64, x: i32, y: i32) {
+    if let Some(rt) = runtime() {
+        let _ = rt
+            .cmd_tx
+            .send_blocking(GpuiCommand::SetPosition { window_id, x, y });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_visible(window_id: u64, visible: bool) {
+    if let Some(rt) = runtime() {
+        let _ = rt
+            .cmd_tx
+            .send_blocking(GpuiCommand::SetVisible { window_id, visible });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_iconify_window(window_id: u64) {
+    if let Some(rt) = runtime() {
+        let _ = rt
+            .cmd_tx
+            .send_blocking(GpuiCommand::IconifyWindow { window_id });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_decorations(window_id: u64, undecorated: bool) {
+    if let Some(rt) = runtime() {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetDecorations {
+            window_id,
+            undecorated,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_raise_lower_window(window_id: u64, raise: bool) {
+    if let Some(rt) = runtime() {
+        let _ = rt
+            .cmd_tx
+            .send_blocking(GpuiCommand::RaiseLower { window_id, raise });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_z_group(window_id: u64, z_group: i8) {
+    if let Some(rt) = runtime() {
+        let _ = rt
+            .cmd_tx
+            .send_blocking(GpuiCommand::SetZGroup { window_id, z_group });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_window_border(
+    window_id: u64,
+    border_width: i32,
+    border_rgb: u32,
+) {
+    if let Some(rt) = runtime() {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetBorder {
+            window_id,
+            border_width,
+            border_rgb,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_reparent_window(
+    window_id: u64,
+    new_parent_window_id: u64,
+    x: i32,
+    y: i32,
+) {
+    if let Some(rt) = runtime() {
+        let _ = rt.cmd_tx.send_blocking(GpuiCommand::ReparentWindow {
+            window_id,
+            new_parent_window_id,
+            x,
+            y,
         });
     }
 }
@@ -2100,5 +2736,66 @@ mod tests {
         );
 
         assert_eq!(utf16_range_to_byte_range("a😀b", 1..3), 1..5);
+    }
+
+    #[test]
+    fn hit_tests_visible_child_frames_in_z_order() {
+        let mut children = vec![
+            ChildFrameState {
+                window_id: 10,
+                x: 10,
+                y: 10,
+                width: 100,
+                height: 80,
+                bg_rgb: 0xffffff,
+                border_rgb: 0x000000,
+                border_width: 1,
+                visible: true,
+                z_group: 1,
+                cursor_style: CursorStyle::PointingHand,
+                scene: WindowScene::default(),
+            },
+            ChildFrameState {
+                window_id: 11,
+                x: 20,
+                y: 20,
+                width: 100,
+                height: 80,
+                bg_rgb: 0xffffff,
+                border_rgb: 0x000000,
+                border_width: 1,
+                visible: true,
+                z_group: -1,
+                cursor_style: CursorStyle::IBeam,
+                scene: WindowScene::default(),
+            },
+            ChildFrameState {
+                window_id: 12,
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 200,
+                bg_rgb: 0xffffff,
+                border_rgb: 0x000000,
+                border_width: 0,
+                visible: false,
+                z_group: 1,
+                cursor_style: CursorStyle::Arrow,
+                scene: WindowScene::default(),
+            },
+        ];
+        children.sort_by_key(|c| c.z_group);
+        // z_group=1 (id=10) is on top of z_group=-1 (id=11), invisible id=12 skipped.
+        assert_eq!(
+            hit_test_children(1, &children, 25, 25),
+            (10, 15, 15, Some(CursorStyle::PointingHand))
+        );
+        // Outside id=10 but inside id=11.
+        assert_eq!(
+            hit_test_children(1, &children, 115, 95),
+            (11, 95, 75, Some(CursorStyle::IBeam))
+        );
+        // Outside all children falls back to parent.
+        assert_eq!(hit_test_children(1, &children, 5, 5), (1, 5, 5, None));
     }
 }

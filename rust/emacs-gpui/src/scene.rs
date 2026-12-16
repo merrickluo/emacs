@@ -471,22 +471,56 @@ pub fn sanitize_line_text(bytes: &[u8]) -> String {
     }
 }
 
-pub fn paint_scene(ops: &[SceneOp], window: &mut Window) {
+pub fn paint_scene_offset(
+    ops: &[SceneOp],
+    ox: i32,
+    oy: i32,
+    outer_clip: Option<ClipRect>,
+    window: &mut Window,
+) {
     for op in ops {
-        let mask = match op {
+        let op_clip = match op {
             SceneOp::FillRect { clip, .. }
             | SceneOp::StrokeRect { clip, .. }
             | SceneOp::TextRun { clip, .. }
             | SceneOp::Underline { clip, .. }
             | SceneOp::FringeBitmap { clip, .. }
-            | SceneOp::Image { clip, .. } => clip.map(ClipRect::to_content_mask),
+            | SceneOp::Image { clip, .. } => *clip,
             SceneOp::CopyRect { .. } => None,
         };
-        window.with_content_mask(mask, |window| paint_single_op(op, window));
+        let shifted_clip = match (
+            op_clip.map(|c| ClipRect {
+                x: c.x + ox,
+                y: c.y + oy,
+                w: c.w,
+                h: c.h,
+            }),
+            outer_clip,
+        ) {
+            (Some(c), Some(o)) => Some(c.intersect(o)),
+            (Some(c), None) => Some(c),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        };
+        if let Some(c) = shifted_clip
+            && (c.w <= 0 || c.h <= 0)
+        {
+            continue;
+        }
+        let mask = shifted_clip.map(ClipRect::to_content_mask);
+        window.with_content_mask(mask, |window| {
+            paint_single_op(op, ox, oy, shifted_clip, window);
+        });
     }
 }
 
-fn paint_single_op(op: &SceneOp, window: &mut Window) {
+fn paint_single_op(
+    op: &SceneOp,
+    ox: i32,
+    oy: i32,
+    shifted_clip: Option<ClipRect>,
+    window: &mut Window,
+) {
     match op {
         SceneOp::FillRect {
             x,
@@ -500,7 +534,7 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                 return;
             }
             let bounds = Bounds::new(
-                point(px(*x as f32), px(*y as f32)),
+                point(px((*x + ox) as f32), px((*y + oy) as f32)),
                 size(px(*w as f32), px(*h as f32)),
             );
             window.paint_quad(fill(bounds, rgb(*color_rgb)));
@@ -518,7 +552,7 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                 return;
             }
             let bounds = Bounds::new(
-                point(px(*x as f32), px(*y as f32)),
+                point(px((*x + ox) as f32), px((*y + oy) as f32)),
                 size(px(*w as f32), px(*h as f32)),
             );
             let t = px((*thickness).max(1) as f32);
@@ -551,13 +585,13 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                     wavy: true,
                 };
                 window.paint_underline(
-                    point(px(*x as f32), px(*y as f32)),
+                    point(px((*x + ox) as f32), px((*y + oy) as f32)),
                     px(*w as f32),
                     &style,
                 );
             } else {
                 let bounds = Bounds::new(
-                    point(px(*x as f32), px(*y as f32)),
+                    point(px((*x + ox) as f32), px((*y + oy) as f32)),
                     size(px(*w as f32), px(t)),
                 );
                 window.paint_quad(fill(bounds, rgb(*color_rgb)));
@@ -591,8 +625,8 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                 &runs,
                 force_width.map(px),
             );
-            let origin_x = px(*x as f32);
-            let base_y = px(*baseline_y as f32);
+            let origin_x = px((*x + ox) as f32);
+            let base_y = px((*baseline_y + oy) as f32);
             for run in &layout.runs {
                 for glyph in &run.glyphs {
                     let pos = point(origin_x + glyph.position.x, base_y + glyph.position.y);
@@ -638,7 +672,10 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
                         cx += 1;
                     }
                     let bounds = Bounds::new(
-                        point(px((x + start as i32) as f32), px((y + r_idx as i32) as f32)),
+                        point(
+                            px((*x + ox + start as i32) as f32),
+                            px((*y + oy + r_idx as i32) as f32),
+                        ),
                         size(px((cx - start) as f32), px(1.0)),
                     );
                     window.paint_quad(fill(bounds, color));
@@ -651,16 +688,16 @@ fn paint_single_op(op: &SceneOp, window: &mut Window) {
             w,
             h,
             image,
-            clip,
+            ..
         } => {
             if *w <= 0 || *h <= 0 {
                 return;
             }
             let image_bounds = Bounds::new(
-                point(px(*x as f32), px(*y as f32)),
+                point(px((*x + ox) as f32), px((*y + oy) as f32)),
                 size(px(*w as f32), px(*h as f32)),
             );
-            let bounds = clip
+            let bounds = shifted_clip
                 .map(|c| {
                     Bounds::new(
                         point(px(c.x as f32), px(c.y as f32)),
