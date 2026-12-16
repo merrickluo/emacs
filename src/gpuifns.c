@@ -21,6 +21,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "lisp.h"
 #include "blockinput.h"
 #include "frame.h"
+#include "window.h"
 #include "keyboard.h"
 #include "dispextern.h"
 #include "font.h"
@@ -250,6 +251,91 @@ gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
   FRAME_MENU_BAR_LINES (f) = nlines;
 }
 
+void
+gpui_change_tool_bar_height (struct frame *f, int height)
+{
+  int unit = max (FRAME_LINE_HEIGHT (f), 1);
+  int old_height = FRAME_TOOL_BAR_HEIGHT (f);
+  int lines = (height + unit - 1) / unit;
+  Lisp_Object fullscreen = get_frame_param (f, Qfullscreen);
+
+  fset_redisplay (f);
+  FRAME_TOOL_BAR_HEIGHT (f) = height;
+  FRAME_TOOL_BAR_LINES (f) = lines;
+  store_frame_param (f, Qtool_bar_lines, make_fixnum (lines));
+
+  if (FRAME_GPUI_WINDOW (f) && FRAME_TOOL_BAR_HEIGHT (f) == 0)
+    {
+      clear_frame (f);
+      clear_current_matrices (f);
+    }
+
+  if (height < old_height && WINDOWP (f->tool_bar_window))
+    clear_glyph_matrix (XWINDOW (f->tool_bar_window)->current_matrix);
+
+  if (!f->tool_bar_resized)
+    {
+      if (NILP (fullscreen) || EQ (fullscreen, Qfullwidth))
+	adjust_frame_size (f, FRAME_TEXT_WIDTH (f), FRAME_TEXT_HEIGHT (f),
+			   1, false, Qtool_bar_lines);
+      else
+	adjust_frame_size (f, -1, -1, 4, false, Qtool_bar_lines);
+      f->tool_bar_resized = f->tool_bar_redisplayed;
+    }
+  else
+    adjust_frame_size (f, -1, -1, 3, false, Qtool_bar_lines);
+
+  adjust_frame_glyphs (f);
+  SET_FRAME_GARBAGED (f);
+
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_clear_under_internal_border (f);
+}
+
+void
+gpui_change_tab_bar_height (struct frame *f, int height)
+{
+  int unit = max (FRAME_LINE_HEIGHT (f), 1);
+  int old_height = FRAME_TAB_BAR_HEIGHT (f);
+  int lines = height / unit;
+
+  if (lines == 0 && height != 0)
+    lines = 1;
+
+  fset_redisplay (f);
+  FRAME_TAB_BAR_HEIGHT (f) = height;
+  FRAME_TAB_BAR_LINES (f) = lines;
+  store_frame_param (f, Qtab_bar_lines, make_fixnum (lines));
+
+  if (FRAME_GPUI_WINDOW (f) && FRAME_TAB_BAR_HEIGHT (f) == 0)
+    {
+      clear_frame (f);
+      clear_current_matrices (f);
+    }
+
+  if (height < old_height && WINDOWP (f->tab_bar_window))
+    clear_glyph_matrix (XWINDOW (f->tab_bar_window)->current_matrix);
+
+  if (!f->tab_bar_resized)
+    {
+      Lisp_Object fullscreen = get_frame_param (f, Qfullscreen);
+      if (NILP (fullscreen) || EQ (fullscreen, Qfullwidth))
+	adjust_frame_size (f, FRAME_TEXT_WIDTH (f), FRAME_TEXT_HEIGHT (f),
+			   1, false, Qtab_bar_lines);
+      else
+	adjust_frame_size (f, -1, -1, 4, false, Qtab_bar_lines);
+      f->tab_bar_resized = f->tab_bar_redisplayed;
+    }
+  else
+    adjust_frame_size (f, -1, -1, 3, false, Qtab_bar_lines);
+
+  adjust_frame_glyphs (f);
+  SET_FRAME_GARBAGED (f);
+
+  if (FRAME_GPUI_WINDOW (f))
+    gpui_clear_under_internal_border (f);
+}
+
 static void
 gpui_set_tab_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
 {
@@ -264,7 +350,12 @@ gpui_set_tab_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
   else
     nlines = 0;
 
-  FRAME_TAB_BAR_LINES (f) = nlines;
+  if (nlines != FRAME_TAB_BAR_LINES (f))
+    {
+      FRAME_TAB_BAR_LINES (f) = nlines;
+      if (FRAME_GPUI_WINDOW (f))
+	gpui_change_tab_bar_height (f, nlines * FRAME_LINE_HEIGHT (f));
+    }
 }
 
 static void
@@ -281,7 +372,12 @@ gpui_set_tool_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
   else
     nlines = 0;
 
-  FRAME_TOOL_BAR_LINES (f) = nlines;
+  if (nlines != FRAME_TOOL_BAR_LINES (f))
+    {
+      FRAME_TOOL_BAR_LINES (f) = nlines;
+      if (FRAME_GPUI_WINDOW (f))
+	gpui_change_tool_bar_height (f, nlines * FRAME_LINE_HEIGHT (f));
+    }
 }
 
 static void

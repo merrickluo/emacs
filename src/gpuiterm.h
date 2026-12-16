@@ -223,7 +223,10 @@ extern ptrdiff_t gpui_image_size_in_bytes (void *img);
 
 extern int gpui_get_color (const char *name, Emacs_Color *color);
 extern void gpui_set_name (struct frame *f, Lisp_Object name, bool explicit);
-extern void gpui_set_frame_visible_invisible (struct frame *f, bool invisible);
+extern void gpui_set_frame_visible_invisible (struct frame *f, bool visible);
+extern void gpui_change_tool_bar_height (struct frame *f, int height);
+extern void gpui_change_tab_bar_height (struct frame *f, int height);
+extern void gpui_clear_under_internal_border (struct frame *f);
 extern void gpui_iconify_frame (struct frame *f);
 extern void gpui_visualize_frame (struct frame *f);
 extern void gpui_unvisualize_frame (struct frame *f);

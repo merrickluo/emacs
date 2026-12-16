@@ -580,6 +580,32 @@ gpui_clear_frame_area (struct frame *f, int x, int y, int width, int height)
 }
 
 static void
+gpui_after_update_window_line (struct window *w,
+			       struct glyph_row *desired_row)
+{
+  struct frame *f;
+  int width, height;
+
+  eassert (w);
+
+  if (!desired_row->mode_line_p && !w->pseudo_window_p)
+    desired_row->redraw_fringe_bitmaps_p = true;
+
+  if (windows_or_buffers_changed
+      && desired_row->full_width_p
+      && (f = XFRAME (w->frame),
+	  width = FRAME_INTERNAL_BORDER_WIDTH (f),
+	  width != 0)
+      && (height = desired_row->visible_height, height > 0))
+    {
+      int y = WINDOW_TO_FRAME_PIXEL_Y (w, max (0, desired_row->y));
+      gpui_clear_frame_area (f, 0, y, width, height);
+      gpui_clear_frame_area (f, FRAME_PIXEL_WIDTH (f) - width, y,
+			     width, height);
+    }
+}
+
+void
 gpui_clear_under_internal_border (struct frame *f)
 {
   if (FRAME_INTERNAL_BORDER_WIDTH (f) <= 0 || !FRAME_FACE_CACHE (f))
@@ -1571,12 +1597,12 @@ gpui_set_frame_offset (struct frame *f, int x, int y, int change_gravity)
 }
 
 void
-gpui_set_frame_visible_invisible (struct frame *f, bool invisible)
+gpui_set_frame_visible_invisible (struct frame *f, bool visible)
 {
-  if (invisible)
-    gpui_unvisualize_frame (f);
-  else
+  if (visible)
     gpui_visualize_frame (f);
+  else
+    gpui_unvisualize_frame (f);
 }
 
 void
@@ -1595,6 +1621,7 @@ gpui_visualize_frame (struct frame *f)
     {
       SET_FRAME_VISIBLE (f, true);
       SET_FRAME_ICONIFIED (f, false);
+      SET_FRAME_GARBAGED (f);
     }
 }
 
@@ -1886,7 +1913,7 @@ static struct redisplay_interface gpui_redisplay_interface =
     gui_insert_glyphs,
     gui_clear_end_of_line,
     NULL, /* scroll_run_hook */
-    NULL, /* after_update_window_line_hook */
+    gpui_after_update_window_line,
     NULL, /* update_window_begin_hook */
     NULL, /* update_window_end_hook */
     gpui_flush,
@@ -1958,6 +1985,8 @@ gpui_term_init (void)
   terminal->delete_terminal_hook = gpui_delete_terminal;
   terminal->get_string_resource_hook = gpui_get_string_resource;
   terminal->menu_show_hook = gpui_menu_show;
+  terminal->change_tab_bar_height_hook = gpui_change_tab_bar_height;
+  terminal->change_tool_bar_height_hook = gpui_change_tool_bar_height;
   terminal->set_new_font_hook = gpui_new_font;
   terminal->defined_color_hook = gpui_defined_color;
   terminal->set_window_size_hook = gpui_set_window_size;
