@@ -197,13 +197,9 @@ impl FontRegistry {
         self.fonts.remove(&handle);
     }
 
-    pub fn get_paint_font(&self, handle: u32) -> Option<(Font, f32, Option<f32>)> {
+    pub fn get_paint_font(&self, handle: u32, text: &str) -> Option<(Font, f32, Option<f32>)> {
         let f = self.fonts.get(&handle)?;
-        let force_width = if f.is_monospace {
-            Some(f.space_width as f32)
-        } else {
-            None
-        };
+        let force_width = force_width_for_text(f.is_monospace, f.space_width, text);
         Some((f.gpui_font.clone(), f.font_size, force_width))
     }
 
@@ -345,6 +341,14 @@ fn compute_char_metric(
         ascent: font.ascent,
         descent: font.descent,
     })
+}
+
+pub fn force_width_for_text(is_monospace: bool, space_width: i32, text: &str) -> Option<f32> {
+    if is_monospace && text.is_ascii() {
+        Some(space_width as f32)
+    } else {
+        None
+    }
 }
 
 fn write_cstr_buf(buf: &mut [c_char; 128], value: &str) {
@@ -518,5 +522,13 @@ mod tests {
         assert_eq!(map_emacs_slant(100), FontStyle::Normal);
         assert_eq!(map_emacs_slant(200), FontStyle::Italic);
         assert_eq!(map_emacs_slant(210), FontStyle::Oblique);
+    }
+
+    #[test]
+    fn disables_force_width_for_non_ascii_text() {
+        assert_eq!(force_width_for_text(true, 8, "hello 123"), Some(8.0));
+        assert_eq!(force_width_for_text(true, 8, "每月定投"), None);
+        assert_eq!(force_width_for_text(true, 8, "a每b"), None);
+        assert_eq!(force_width_for_text(false, 8, "hello"), None);
     }
 }

@@ -1,4 +1,6 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -326,10 +328,13 @@ impl WindowScene {
             return 0;
         }
 
+        let had_copy = new_ops
+            .iter()
+            .any(|op| matches!(op, SceneOp::CopyRect { .. }));
         let existing = Rc::make_mut(&mut self.ops);
         Self::apply_seq(existing, new_ops);
 
-        if existing.len() > 2500 {
+        if existing.len() > 300 || (had_copy && existing.len() > 120) {
             compact_occluded_ops(existing);
         }
         compact_fills(existing)
@@ -407,12 +412,21 @@ impl WindowScene {
         let dx = dst_x - src_x;
         let dy = dst_y - src_y;
 
+        let dst_bounds = (dst_x, dst_y, w, h);
         let copied: Vec<SceneOp> = existing
             .iter()
-            .filter_map(|op| op.translated_clipped(src, dx, dy))
+            .filter_map(|op| {
+                let translated = op.translated_clipped(src, dx, dy)?;
+                if let SceneOp::FillRect { color_rgb, .. } = &translated
+                    && *color_rgb == bg_rgb
+                    && rect_contains(dst_bounds, translated.effective_bounds())
+                {
+                    return None;
+                }
+                Some(translated)
+            })
             .collect();
 
-        let dst_bounds = (dst_x, dst_y, w, h);
         existing.retain(|op| !rect_contains(dst_bounds, op.effective_bounds()));
         existing.push(SceneOp::FillRect {
             x: dst_x,
@@ -536,6 +550,59 @@ pub struct GlyphRunKey {
     pub text: String,
 }
 
+trait GlyphRunLookup {
+    fn key_tuple(&self) -> (&Font, u32, Option<u32>, &str);
+}
+
+impl GlyphRunLookup for GlyphRunKey {
+    fn key_tuple(&self) -> (&Font, u32, Option<u32>, &str) {
+        (
+            &self.font,
+            self.font_size_bits,
+            self.force_width_bits,
+            &self.text,
+        )
+    }
+}
+
+struct GlyphRunKeyRef<'a> {
+    font: &'a Font,
+    font_size_bits: u32,
+    force_width_bits: Option<u32>,
+    text: &'a str,
+}
+
+impl<'a> GlyphRunLookup for GlyphRunKeyRef<'a> {
+    fn key_tuple(&self) -> (&Font, u32, Option<u32>, &str) {
+        (
+            self.font,
+            self.font_size_bits,
+            self.force_width_bits,
+            self.text,
+        )
+    }
+}
+
+impl<'a> Borrow<dyn GlyphRunLookup + 'a> for GlyphRunKey {
+    fn borrow(&self) -> &(dyn GlyphRunLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn GlyphRunLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_tuple() == other.key_tuple()
+    }
+}
+
+impl Eq for dyn GlyphRunLookup + '_ {}
+
+impl Hash for dyn GlyphRunLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_tuple().hash(state);
+    }
+}
+
 /// Bounded FIFO cache for shaped GPUI `LineLayout` runs, keyed without foreground color.
 pub struct GlyphRunCache<V = Arc<LineLayout>> {
     map: HashMap<GlyphRunKey, V>,
@@ -568,14 +635,33 @@ impl<V> GlyphRunCache<V> {
 }
 
 impl<V: Clone> GlyphRunCache<V> {
-    pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: GlyphRunKey, build: F) -> V {
-        if let Some(cached) = self.map.get(&key) {
+    pub fn get_or_insert_with_ref<F: FnOnce() -> V>(
+        &mut self,
+        font: &Font,
+        font_size_bits: u32,
+        force_width_bits: Option<u32>,
+        text: &str,
+        build: F,
+    ) -> V {
+        let probe = GlyphRunKeyRef {
+            font,
+            font_size_bits,
+            force_width_bits,
+            text,
+        };
+        if let Some(cached) = self.map.get(&probe as &dyn GlyphRunLookup) {
             self.hits += 1;
             return cached.clone();
         }
         self.misses += 1;
         let value = build();
         if self.max_entries > 0 {
+            let key = GlyphRunKey {
+                font: font.clone(),
+                font_size_bits,
+                force_width_bits,
+                text: text.to_string(),
+            };
             while self.map.len() >= self.max_entries {
                 if let Some(evicted) = self.order.pop_front() {
                     self.map.remove(&evicted);
@@ -587,6 +673,17 @@ impl<V: Clone> GlyphRunCache<V> {
             self.map.insert(key, value.clone());
         }
         value
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: GlyphRunKey, build: F) -> V {
+        self.get_or_insert_with_ref(
+            &key.font,
+            key.font_size_bits,
+            key.force_width_bits,
+            &key.text,
+            build,
+        )
     }
 }
 
@@ -601,6 +698,32 @@ pub fn sanitize_line_text(bytes: &[u8]) -> String {
     }
 }
 
+fn op_shifted_clip(op: &SceneOp, ox: i32, oy: i32, outer_clip: Option<ClipRect>) -> Option<ClipRect> {
+    let op_clip = match op {
+        SceneOp::FillRect { clip, .. }
+        | SceneOp::StrokeRect { clip, .. }
+        | SceneOp::TextRun { clip, .. }
+        | SceneOp::Underline { clip, .. }
+        | SceneOp::FringeBitmap { clip, .. }
+        | SceneOp::Image { clip, .. } => *clip,
+        SceneOp::CopyRect { .. } => None,
+    };
+    match (
+        op_clip.map(|c| ClipRect {
+            x: c.x + ox,
+            y: c.y + oy,
+            w: c.w,
+            h: c.h,
+        }),
+        outer_clip,
+    ) {
+        (Some(c), Some(o)) => Some(c.intersect(o)),
+        (Some(c), None) => Some(c),
+        (None, Some(o)) => Some(o),
+        (None, None) => None,
+    }
+}
+
 pub fn paint_scene_offset(
     ops: &[SceneOp],
     ox: i32,
@@ -609,39 +732,26 @@ pub fn paint_scene_offset(
     glyph_cache: &mut GlyphRunCache,
     window: &mut Window,
 ) {
-    for op in ops {
-        let op_clip = match op {
-            SceneOp::FillRect { clip, .. }
-            | SceneOp::StrokeRect { clip, .. }
-            | SceneOp::TextRun { clip, .. }
-            | SceneOp::Underline { clip, .. }
-            | SceneOp::FringeBitmap { clip, .. }
-            | SceneOp::Image { clip, .. } => *clip,
-            SceneOp::CopyRect { .. } => None,
-        };
-        let shifted_clip = match (
-            op_clip.map(|c| ClipRect {
-                x: c.x + ox,
-                y: c.y + oy,
-                w: c.w,
-                h: c.h,
-            }),
-            outer_clip,
-        ) {
-            (Some(c), Some(o)) => Some(c.intersect(o)),
-            (Some(c), None) => Some(c),
-            (None, Some(o)) => Some(o),
-            (None, None) => None,
-        };
+    let mut i = 0;
+    while i < ops.len() {
+        let shifted_clip = op_shifted_clip(&ops[i], ox, oy, outer_clip);
         if let Some(c) = shifted_clip
             && (c.w <= 0 || c.h <= 0)
         {
+            i += 1;
             continue;
+        }
+        let mut end = i + 1;
+        while end < ops.len() && op_shifted_clip(&ops[end], ox, oy, outer_clip) == shifted_clip {
+            end += 1;
         }
         let mask = shifted_clip.map(ClipRect::to_content_mask);
         window.with_content_mask(mask, |window| {
-            paint_single_op(op, ox, oy, shifted_clip, glyph_cache, window);
+            for op in &ops[i..end] {
+                paint_single_op(op, ox, oy, shifted_clip, glyph_cache, window);
+            }
         });
+        i = end;
     }
 }
 
@@ -743,28 +853,28 @@ fn paint_single_op(
                 return;
             }
             let color = gpui::Hsla::from(rgb(*color_rgb));
-            let key = GlyphRunKey {
-                font: font.clone(),
-                font_size_bits: font_size.to_bits(),
-                force_width_bits: force_width.map(f32::to_bits),
-                text: text.clone(),
-            };
-            let layout = glyph_cache.get_or_insert_with(key, || {
-                let runs = [TextRun {
-                    len: text.len(),
-                    font: font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }];
-                window.text_system().layout_line(
-                    text.clone(),
-                    px(*font_size),
-                    &runs,
-                    force_width.map(px),
-                )
-            });
+            let layout = glyph_cache.get_or_insert_with_ref(
+                font,
+                font_size.to_bits(),
+                force_width.map(f32::to_bits),
+                text,
+                || {
+                    let runs = [TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    window.text_system().layout_line(
+                        text.clone(),
+                        px(*font_size),
+                        &runs,
+                        force_width.map(px),
+                    )
+                },
+            );
             let origin_x = px((*x + ox) as f32);
             let base_y = px((*baseline_y + oy) as f32);
             for run in &layout.runs {
@@ -1146,5 +1256,72 @@ mod tests {
         // "a" should have been evicted when "c" was inserted at capacity 2.
         assert_eq!(cache.get_or_insert_with(mk_key("a"), || 4), 4);
         assert_eq!(cache.stats(), (1, 4, 2));
+    }
+
+    #[test]
+    fn repeated_copy_rect_scrolls_do_not_stack_background_fills() {
+        let mut scene = WindowScene::default();
+        let font = gpui::font("DejaVu Sans Mono");
+        let rows = 20i32;
+        let row_h = 20i32;
+        let initial: Vec<SceneOp> = (0..rows)
+            .flat_map(|r| {
+                [
+                    fill_op(0, r * row_h, 400, row_h, 0xffffff),
+                    SceneOp::TextRun {
+                        x: 8,
+                        y: r * row_h,
+                        w: 120,
+                        h: row_h,
+                        baseline_y: r * row_h + 15,
+                        color_rgb: 0x000000,
+                        font: font.clone(),
+                        font_size: 14.0,
+                        force_width: Some(8.0),
+                        text: format!("line {r}"),
+                        clip: None,
+                    },
+                ]
+            })
+            .collect();
+        scene.apply_commit(true, initial);
+
+        for step in 0..30 {
+            let new_y = (rows - 1) * row_h;
+            scene.apply_commit(
+                false,
+                vec![
+                    SceneOp::CopyRect {
+                        src_x: 0,
+                        src_y: row_h,
+                        dst_x: 0,
+                        dst_y: 0,
+                        w: 400,
+                        h: (rows - 1) * row_h,
+                        bg_rgb: 0xffffff,
+                    },
+                    fill_op(0, new_y, 400, row_h, 0xffffff),
+                    SceneOp::TextRun {
+                        x: 8,
+                        y: new_y,
+                        w: 120,
+                        h: row_h,
+                        baseline_y: new_y + 15,
+                        color_rgb: 0x000000,
+                        font: font.clone(),
+                        font_size: 14.0,
+                        force_width: Some(8.0),
+                        text: format!("scrolled {step}"),
+                        clip: None,
+                    },
+                ],
+            );
+        }
+
+        assert!(
+            scene.ops.len() < 150,
+            "expected bounded scene ops after 30 scrolls, got {}",
+            scene.ops.len()
+        );
     }
 }

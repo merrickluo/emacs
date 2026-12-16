@@ -611,6 +611,60 @@ impl FrameStatsTracker {
     }
 }
 
+#[derive(Default)]
+struct ClipboardSlot {
+    local: Option<String>,
+    baseline_external: Option<String>,
+}
+
+impl ClipboardSlot {
+    fn record_write(&mut self, text: Option<String>, observed_after: Option<String>) {
+        match text {
+            None => {
+                self.local = None;
+                self.baseline_external = None;
+            }
+            Some(s) => {
+                if observed_after.as_deref() == Some(s.as_str()) {
+                    self.baseline_external = None;
+                } else {
+                    self.baseline_external = observed_after;
+                }
+                self.local = Some(s);
+            }
+        }
+    }
+
+    fn resolve_read(&mut self, observed: Option<String>) -> Option<String> {
+        if let Some(local) = self.local.as_ref() {
+            if observed.is_none() || observed == self.baseline_external {
+                return Some(local.clone());
+            }
+            self.local = None;
+            self.baseline_external = None;
+        }
+        observed
+    }
+}
+
+fn read_gpui_selection(cx: &mut AsyncApp, primary: bool) -> Option<String> {
+    cx.update(|cx| {
+        let item = if primary {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            {
+                cx.read_from_primary()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            {
+                None
+            }
+        } else {
+            cx.read_from_clipboard()
+        };
+        item.and_then(|i| i.text())
+    })
+}
+
 struct RuntimeState {
     event_fd: RawFd,
     events: Mutex<VecDeque<GpuiEvent>>,
@@ -628,8 +682,8 @@ struct RuntimeState {
     monitors: Mutex<Vec<CachedMonitor>>,
     images: Mutex<HashMap<u64, Arc<RenderImage>>>,
     event_texts: Mutex<HashMap<u32, String>>,
-    clipboard_cache: Mutex<Option<String>>,
-    primary_cache: Mutex<Option<String>>,
+    clipboard_cache: Mutex<ClipboardSlot>,
+    primary_cache: Mutex<ClipboardSlot>,
     frame_stats: Mutex<FrameStatsTracker>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
@@ -666,8 +720,8 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         monitors: Mutex::new(Vec::new()),
         images: Mutex::new(HashMap::new()),
         event_texts: Mutex::new(HashMap::new()),
-        clipboard_cache: Mutex::new(None),
-        primary_cache: Mutex::new(None),
+        clipboard_cache: Mutex::new(ClipboardSlot::default()),
+        primary_cache: Mutex::new(ClipboardSlot::default()),
         frame_stats: Mutex::new(FrameStatsTracker::default()),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
@@ -2795,17 +2849,8 @@ async fn handle_commands(
                 }
             }
             GpuiCommand::ClipboardWrite { primary, text } => {
-                if let Some(rt) = runtime() {
-                    let cache = if primary {
-                        &rt.primary_cache
-                    } else {
-                        &rt.clipboard_cache
-                    };
-                    if let Ok(mut guard) = cache.lock() {
-                        *guard = text.clone();
-                    }
-                }
-                if let Some(s) = text {
+                if let Some(s) = text.as_ref() {
+                    let s = s.clone();
                     let _ = cx.update(|cx| {
                         let item = ClipboardItem::new_string(s);
                         if primary {
@@ -2818,33 +2863,33 @@ async fn handle_commands(
                         }
                     });
                 }
-            }
-            GpuiCommand::ClipboardRead { primary, reply } => {
-                let from_gpui = cx.update(|cx| {
-                    let item = if primary {
-                        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                        {
-                            cx.read_from_primary()
-                        }
-                        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-                        {
-                            None
-                        }
-                    } else {
-                        cx.read_from_clipboard()
-                    };
-                    item.and_then(|i| i.text())
-                });
-
-                let resolved = from_gpui.or_else(|| {
-                    let rt = runtime()?;
+                let observed_after = read_gpui_selection(cx, primary);
+                if let Some(rt) = runtime() {
                     let cache = if primary {
                         &rt.primary_cache
                     } else {
                         &rt.clipboard_cache
                     };
-                    cache.lock().ok().and_then(|guard| guard.clone())
-                });
+                    if let Ok(mut guard) = cache.lock() {
+                        guard.record_write(text, observed_after);
+                    }
+                }
+            }
+            GpuiCommand::ClipboardRead { primary, reply } => {
+                let from_gpui = read_gpui_selection(cx, primary);
+                let resolved = if let Some(rt) = runtime() {
+                    let cache = if primary {
+                        &rt.primary_cache
+                    } else {
+                        &rt.clipboard_cache
+                    };
+                    match cache.lock() {
+                        Ok(mut guard) => guard.resolve_read(from_gpui),
+                        Err(_) => from_gpui,
+                    }
+                } else {
+                    from_gpui
+                };
 
                 let (lock, cvar) = &*reply;
                 if let Ok(mut guard) = lock.lock() {
@@ -3721,7 +3766,7 @@ pub extern "C" fn gpui_rust_commit_ops(
                     }
                     let (font, font_size, force_width) = reg
                         .as_deref()
-                        .and_then(|r| r.get_paint_font(op.font_handle))
+                        .and_then(|r| r.get_paint_font(op.font_handle, &text))
                         .unwrap_or_else(|| (gpui::font("DejaVu Sans Mono"), 14.0, None));
                     scene_ops.push(SceneOp::TextRun {
                         x: op.x,
@@ -3930,7 +3975,7 @@ pub extern "C" fn gpui_rust_clipboard_set(
         &rt.clipboard_cache
     };
     if let Ok(mut guard) = cache.lock() {
-        *guard = text.clone();
+        guard.local = text.clone();
     }
     let _ = rt
         .cmd_tx
@@ -3944,7 +3989,7 @@ fn cached_clipboard_text(rt: &RuntimeState, primary: bool) -> Option<String> {
     } else {
         &rt.clipboard_cache
     };
-    cache.lock().ok().and_then(|g| g.clone())
+    cache.lock().ok().and_then(|g| g.local.clone())
 }
 
 #[unsafe(no_mangle)]
@@ -4393,5 +4438,39 @@ mod tests {
         resolve_reply(&reply, 27);
         resolve_reply(&reply, 99);
         assert_eq!(wait_modal_reply(&reply), 27);
+    }
+
+    #[test]
+    fn clipboard_slot_handles_unfocused_wayland_write_and_external_updates() {
+        let mut slot = ClipboardSlot::default();
+        // Unfocused Wayland rejects set_selection, leaving an external value.
+        slot.record_write(
+            Some("Hello GPUI 世界".to_string()),
+            Some("external-old".to_string()),
+        );
+        assert_eq!(
+            slot.resolve_read(Some("external-old".to_string())),
+            Some("Hello GPUI 世界".to_string())
+        );
+
+        // Once another desktop app copies new content, read sees the new external text.
+        assert_eq!(
+            slot.resolve_read(Some("external-new".to_string())),
+            Some("external-new".to_string())
+        );
+
+        // Accepted Wayland write works normally.
+        slot.record_write(Some("accepted".to_string()), Some("accepted".to_string()));
+        assert_eq!(
+            slot.resolve_read(Some("accepted".to_string())),
+            Some("accepted".to_string())
+        );
+
+        // Disowning clears the local override.
+        slot.record_write(None, Some("accepted".to_string()));
+        assert_eq!(
+            slot.resolve_read(Some("external-after-disown".to_string())),
+            Some("external-after-disown".to_string())
+        );
     }
 }
