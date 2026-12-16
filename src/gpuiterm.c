@@ -38,6 +38,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "fontset.h"
 #include "buffer.h"
 #include "window.h"
+#include "menu.h"
 #include "gpui_ffi.h"
 #include "gpuiterm.h"
 
@@ -754,18 +755,322 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
   return count;
 }
 
+static const char *
+gpui_cstr_utf8 (Lisp_Object str, char ***pool, size_t *pool_len, size_t *pool_cap)
+{
+  if (!STRINGP (str))
+    return NULL;
+  if (STRING_MULTIBYTE (str))
+    str = ENCODE_UTF_8 (str);
+  char *copy = xstrdup (SSDATA (str));
+  if (*pool_len >= *pool_cap)
+    {
+      *pool_cap = *pool_cap ? *pool_cap * 2 : 32;
+      *pool = xrealloc (*pool, *pool_cap * sizeof **pool);
+    }
+  (*pool)[(*pool_len)++] = copy;
+  return copy;
+}
+
+static int gpui_popup_activated_flag;
+
+int
+popup_activated (void)
+{
+  return gpui_popup_activated_flag;
+}
+
+DEFUN ("menu-or-popup-active-p", Fmenu_or_popup_active_p,
+       Smenu_or_popup_active_p, 0, 0, 0,
+       doc: /* SKIP: real doc in xmenu.c.  */)
+  (void)
+{
+  return gpui_popup_activated_flag ? Qt : Qnil;
+}
+
 static Lisp_Object
 gpui_menu_show (struct frame *f, int x, int y, int menuflags,
 		Lisp_Object title, const char **error_name)
 {
-  ((void) f);
-  ((void) x);
-  ((void) y);
-  ((void) menuflags);
-  ((void) title);
-  if (error_name)
-    *error_name = "GPUI menus are not yet implemented";
+  *error_name = NULL;
+
+  if (menu_items_used <= MENU_ITEMS_PANE_LENGTH)
+    {
+      *error_name = "Empty menu";
+      return Qnil;
+    }
+
+  USE_SAFE_ALLOCA;
+  struct gpui_menu_item *items;
+  int32_t *parent_id_stack;
+  Lisp_Object *subprefix_stack;
+  SAFE_NALLOCA (items, 1, menu_items_used);
+  SAFE_NALLOCA (parent_id_stack, 1, menu_items_used);
+  SAFE_NALLOCA (subprefix_stack, 1, menu_items_used);
+
+  char **str_pool = NULL;
+  size_t str_pool_len = 0, str_pool_cap = 0;
+  size_t count = 0;
+  int submenu_depth = 0;
+  int32_t cur_parent_id = -1;
+  int32_t last_item_id = -1;
+  Lisp_Object prefix = Qnil, entry = Qnil;
+
+  for (ptrdiff_t i = 0; i < menu_items_used; )
+    {
+      if (NILP (AREF (menu_items, i)))
+	{
+	  parent_id_stack[submenu_depth] = cur_parent_id;
+	  cur_parent_id = last_item_id;
+	  subprefix_stack[submenu_depth] = prefix;
+	  prefix = entry;
+	  submenu_depth++;
+	  i++;
+	}
+      else if (EQ (AREF (menu_items, i), Qlambda))
+	{
+	  if (submenu_depth > 0)
+	    {
+	      submenu_depth--;
+	      cur_parent_id = parent_id_stack[submenu_depth];
+	      prefix = subprefix_stack[submenu_depth];
+	    }
+	  i++;
+	}
+      else if (EQ (AREF (menu_items, i), Qt))
+	{
+	  Lisp_Object pane_name = AREF (menu_items, i + MENU_ITEMS_PANE_NAME);
+	  prefix = AREF (menu_items, i + MENU_ITEMS_PANE_PREFIX);
+	  if (menu_items_n_panes > 1 && STRINGP (pane_name)
+	      && SBYTES (pane_name) > 0)
+	    {
+	      if (count > 0)
+		items[count++] = (struct gpui_menu_item) {
+		  .id = -1, .parent_id = -1, .flags = GPUI_MENU_SEPARATOR,
+		};
+	      items[count++] = (struct gpui_menu_item) {
+		.id = -1,
+		.parent_id = -1,
+		.flags = GPUI_MENU_TITLE,
+		.label = gpui_cstr_utf8 (pane_name, &str_pool,
+					 &str_pool_len, &str_pool_cap),
+	      };
+	    }
+	  i += MENU_ITEMS_PANE_LENGTH;
+	}
+      else if (EQ (AREF (menu_items, i), Qquote))
+	{
+	  i += 1;
+	}
+      else
+	{
+	  Lisp_Object name = AREF (menu_items, i + MENU_ITEMS_ITEM_NAME);
+	  Lisp_Object enable = AREF (menu_items, i + MENU_ITEMS_ITEM_ENABLE);
+	  Lisp_Object value = AREF (menu_items, i + MENU_ITEMS_ITEM_VALUE);
+	  Lisp_Object descrip = AREF (menu_items, i + MENU_ITEMS_ITEM_EQUIV_KEY);
+	  Lisp_Object def = AREF (menu_items, i + MENU_ITEMS_ITEM_DEFINITION);
+	  Lisp_Object type = AREF (menu_items, i + MENU_ITEMS_ITEM_TYPE);
+	  Lisp_Object selected = AREF (menu_items, i + MENU_ITEMS_ITEM_SELECTED);
+	  bool has_sub = (i + MENU_ITEMS_ITEM_LENGTH < menu_items_used
+			  && NILP (AREF (menu_items, i + MENU_ITEMS_ITEM_LENGTH)));
+	  uint32_t flags = 0;
+
+	  entry = value;
+	  last_item_id = (int32_t) i;
+
+	  if (NILP (def) && STRINGP (name)
+	      && menu_separator_name_p (SSDATA (name)))
+	    flags |= GPUI_MENU_SEPARATOR;
+	  else
+	    {
+	      if (!NILP (enable))
+		flags |= GPUI_MENU_ENABLED;
+	      if (has_sub)
+		flags |= GPUI_MENU_SUBMENU;
+	      if (EQ (type, QCtoggle))
+		flags |= GPUI_MENU_TOGGLE;
+	      else if (EQ (type, QCradio))
+		flags |= GPUI_MENU_RADIO;
+	      if (!NILP (selected))
+		flags |= GPUI_MENU_SELECTED;
+	    }
+
+	  items[count++] = (struct gpui_menu_item) {
+	    .id = (int32_t) i,
+	    .parent_id = cur_parent_id,
+	    .flags = flags,
+	    .label = gpui_cstr_utf8 (name, &str_pool,
+				     &str_pool_len, &str_pool_cap),
+	    .shortcut = gpui_cstr_utf8 (descrip, &str_pool,
+					&str_pool_len, &str_pool_cap),
+	  };
+	  i += MENU_ITEMS_ITEM_LENGTH;
+	}
+    }
+
+  const char *title_cstr = gpui_cstr_utf8 (title, &str_pool,
+					   &str_pool_len, &str_pool_cap);
+
+  unrequest_sigio ();
+  gpui_popup_activated_flag++;
+  int32_t chosen = gpui_rust_show_popup_menu (FRAME_GPUI_WINDOW (f),
+					      x, y, title_cstr,
+					      items, count);
+  gpui_popup_activated_flag--;
+  request_sigio ();
+
+  FRAME_DISPLAY_INFO (f)->grabbed = 0;
+
+  for (size_t s = 0; s < str_pool_len; s++)
+    xfree (str_pool[s]);
+  xfree (str_pool);
+
+  if (chosen < 0 || chosen >= menu_items_used)
+    {
+      SAFE_FREE ();
+      if (!(menuflags & MENU_FOR_CLICK))
+	quit ();
+      return Qnil;
+    }
+
+  prefix = entry = Qnil;
+  submenu_depth = 0;
+  for (ptrdiff_t i = 0; i < menu_items_used; )
+    {
+      if (NILP (AREF (menu_items, i)))
+	{
+	  subprefix_stack[submenu_depth++] = prefix;
+	  prefix = entry;
+	  i++;
+	}
+      else if (EQ (AREF (menu_items, i), Qlambda))
+	{
+	  prefix = subprefix_stack[--submenu_depth];
+	  i++;
+	}
+      else if (EQ (AREF (menu_items, i), Qt))
+	{
+	  prefix = AREF (menu_items, i + MENU_ITEMS_PANE_PREFIX);
+	  i += MENU_ITEMS_PANE_LENGTH;
+	}
+      else if (EQ (AREF (menu_items, i), Qquote))
+	i += 1;
+      else
+	{
+	  entry = AREF (menu_items, i + MENU_ITEMS_ITEM_VALUE);
+	  if (i == (ptrdiff_t) chosen)
+	    {
+	      if (menuflags & MENU_KEYMAPS)
+		{
+		  entry = list1 (entry);
+		  if (!NILP (prefix))
+		    entry = Fcons (prefix, entry);
+		  for (int j = submenu_depth - 1; j >= 0; j--)
+		    if (!NILP (subprefix_stack[j]))
+		      entry = Fcons (subprefix_stack[j], entry);
+		}
+	      SAFE_FREE ();
+	      return entry;
+	    }
+	  i += MENU_ITEMS_ITEM_LENGTH;
+	}
+    }
+
+  SAFE_FREE ();
   return Qnil;
+}
+
+static Lisp_Object
+gpui_popup_dialog (struct frame *f, Lisp_Object header, Lisp_Object contents)
+{
+  Lisp_Object title = Fcar (contents);
+  CHECK_STRING (title);
+
+  specpdl_ref specpdl_count = SPECPDL_INDEX ();
+  record_unwind_protect_void (unuse_menu_items);
+
+  if (NILP (Fcar (Fcdr (contents))))
+    contents = list2 (title, Fcons (build_string ("Ok"), Qt));
+
+  list_of_panes (list1 (contents));
+
+  if (menu_items_used <= MENU_ITEMS_PANE_LENGTH)
+    {
+      unbind_to (specpdl_count, Qnil);
+      discard_menu_items ();
+      error ("Empty dialog");
+    }
+
+  USE_SAFE_ALLOCA;
+  struct gpui_menu_item *buttons;
+  Lisp_Object *vals;
+  SAFE_NALLOCA (buttons, 1, menu_items_used);
+  SAFE_NALLOCA (vals, 1, menu_items_used);
+
+  char **str_pool = NULL;
+  size_t str_pool_len = 0, str_pool_cap = 0;
+  size_t nb_buttons = 0;
+  Lisp_Object msg_obj = AREF (menu_items, MENU_ITEMS_PANE_NAME);
+
+  for (ptrdiff_t i = MENU_ITEMS_PANE_LENGTH; i < menu_items_used; )
+    {
+      Lisp_Object item_name = AREF (menu_items, i + MENU_ITEMS_ITEM_NAME);
+      if (NILP (item_name))
+	{
+	  for (size_t s = 0; s < str_pool_len; s++)
+	    xfree (str_pool[s]);
+	  xfree (str_pool);
+	  SAFE_FREE ();
+	  unbind_to (specpdl_count, Qnil);
+	  discard_menu_items ();
+	  error ("Submenu in dialog items");
+	}
+      if (EQ (item_name, Qquote))
+	{
+	  i += 1;
+	  continue;
+	}
+      Lisp_Object enable = AREF (menu_items, i + MENU_ITEMS_ITEM_ENABLE);
+      Lisp_Object value = AREF (menu_items, i + MENU_ITEMS_ITEM_VALUE);
+
+      buttons[nb_buttons] = (struct gpui_menu_item) {
+	.id = (int32_t) nb_buttons,
+	.parent_id = -1,
+	.flags = !NILP (enable) ? GPUI_MENU_ENABLED : 0,
+	.label = gpui_cstr_utf8 (item_name, &str_pool,
+				 &str_pool_len, &str_pool_cap),
+      };
+      vals[nb_buttons] = value;
+      nb_buttons++;
+      i += MENU_ITEMS_ITEM_LENGTH;
+    }
+
+  const char *hdr = NILP (header) ? "Question" : "Information";
+  const char *msg = gpui_cstr_utf8 (msg_obj, &str_pool,
+				    &str_pool_len, &str_pool_cap);
+
+  unrequest_sigio ();
+  gpui_popup_activated_flag++;
+  int32_t chosen = gpui_rust_show_dialog (FRAME_GPUI_WINDOW (f),
+					  hdr, msg ? msg : "",
+					  buttons, nb_buttons);
+  gpui_popup_activated_flag--;
+  request_sigio ();
+
+  Lisp_Object result = (chosen >= 0 && (size_t) chosen < nb_buttons)
+    ? vals[chosen] : Qnil;
+
+  for (size_t s = 0; s < str_pool_len; s++)
+    xfree (str_pool[s]);
+  xfree (str_pool);
+  SAFE_FREE ();
+  unbind_to (specpdl_count, Qnil);
+  discard_menu_items ();
+
+  if (chosen < 0 || (size_t) chosen >= nb_buttons)
+    quit ();
+
+  return result;
 }
 
 static const char *
@@ -3088,6 +3393,7 @@ gpui_term_init (void)
   terminal->delete_terminal_hook = gpui_delete_terminal;
   terminal->get_string_resource_hook = gpui_get_string_resource;
   terminal->menu_show_hook = gpui_menu_show;
+  terminal->popup_dialog_hook = gpui_popup_dialog;
   terminal->change_tab_bar_height_hook = gpui_change_tab_bar_height;
   terminal->change_tool_bar_height_hook = gpui_change_tool_bar_height;
   terminal->set_new_font_hook = gpui_new_font;
@@ -3158,6 +3464,8 @@ syms_of_gpuiterm (void)
   DEFVAR_LISP ("x-toolkit-scroll-bars", Vx_toolkit_scroll_bars,
      doc: /* SKIP: real doc in xterm.c.  */);
   Vx_toolkit_scroll_bars = Qt;
+
+  defsubr (&Smenu_or_popup_active_p);
 
   Fprovide (Qgpui, Qnil);
 }

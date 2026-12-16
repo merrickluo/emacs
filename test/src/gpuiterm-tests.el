@@ -196,4 +196,27 @@
       (horizontal-scroll-bar-mode (if orig-h 1 -1))
       (scroll-bar-mode (if orig-v 1 -1)))))
 
+(ert-deftest gpuiterm-tests-menu-bar-and-hooks ()
+  "GPUI menu-bar/tab-bar/tool-bar toggles and menu/dialog functions work."
+  (skip-unless (eq (window-system) 'gpui))
+  (should (fboundp 'x-popup-menu))
+  (should (fboundp 'x-popup-dialog))
+  (should (fboundp 'menu-or-popup-active-p))
+  (should-not (menu-or-popup-active-p))
+  (let ((orig-menu menu-bar-mode)
+        (orig-tab tab-bar-mode)
+        (orig-tool tool-bar-mode))
+    (unwind-protect
+        (progn
+          (menu-bar-mode 1)
+          (tab-bar-mode 1)
+          (tool-bar-mode 1)
+          (redisplay t)
+          (should menu-bar-mode)
+          (should tab-bar-mode)
+          (should tool-bar-mode))
+      (tool-bar-mode (if orig-tool 1 -1))
+      (tab-bar-mode (if orig-tab 1 -1))
+      (menu-bar-mode (if orig-menu 1 -1)))))
+
 ;;; gpuiterm-tests.el ends here
