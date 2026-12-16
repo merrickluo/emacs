@@ -1438,6 +1438,24 @@ DEFUN ("x-show-tip", Fx_show_tip, Sx_show_tip, 1, 6, 0,
   return unbind_to (count, Qnil);
 }
 
+DEFUN ("gpui-frame-stats", Fgpui_frame_stats, Sgpui_frame_stats, 0, 0, 0,
+       doc: /* Return GPUI renderer and glyph-cache statistics as an alist.  */)
+  (void)
+{
+  struct gpui_frame_stats st;
+  if (!gpui_rust_get_frame_stats (&st))
+    return Qnil;
+
+  return list (Fcons (Qframes_painted, make_uint (st.frames_painted)),
+	       Fcons (Qlast_paint_us, make_uint (st.last_paint_us)),
+	       Fcons (Qavg_paint_us, make_uint (st.avg_paint_us)),
+	       Fcons (Qlast_op_count, make_uint (st.last_op_count)),
+	       Fcons (Qfill_batches_merged, make_uint (st.fill_batches_merged)),
+	       Fcons (Qglyph_cache_hits, make_uint (st.glyph_cache_hits)),
+	       Fcons (Qglyph_cache_misses, make_uint (st.glyph_cache_misses)),
+	       Fcons (Qglyph_cache_entries, make_uint (st.glyph_cache_entries)));
+}
+
 /* Must match frame_parms[] in frame.c in order and length (63 entries).  */
 frame_parm_handler gpui_frame_parm_handlers[] =
   {
@@ -1515,6 +1533,14 @@ syms_of_gpuifns (void)
   DEFSYM (Qcancel_timer, "cancel-timer");
   DEFSYM (Qrun_at_time, "run-at-time");
   DEFSYM (Qassq_delete_all, "assq-delete-all");
+  DEFSYM (Qframes_painted, "frames-painted");
+  DEFSYM (Qlast_paint_us, "last-paint-us");
+  DEFSYM (Qavg_paint_us, "avg-paint-us");
+  DEFSYM (Qlast_op_count, "last-op-count");
+  DEFSYM (Qfill_batches_merged, "fill-batches-merged");
+  DEFSYM (Qglyph_cache_hits, "glyph-cache-hits");
+  DEFSYM (Qglyph_cache_misses, "glyph-cache-misses");
+  DEFSYM (Qglyph_cache_entries, "glyph-cache-entries");
 
   defsubr (&Sx_open_connection);
   defsubr (&Sx_close_connection);
@@ -1538,6 +1564,7 @@ syms_of_gpuifns (void)
   defsubr (&Sx_synchronize);
   defsubr (&Sx_hide_tip);
   defsubr (&Sx_show_tip);
+  defsubr (&Sgpui_frame_stats);
 
   tip_frame = Qnil;
   staticpro (&tip_frame);

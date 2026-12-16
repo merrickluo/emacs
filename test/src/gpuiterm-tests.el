@@ -219,4 +219,20 @@
       (tab-bar-mode (if orig-tab 1 -1))
       (menu-bar-mode (if orig-menu 1 -1)))))
 
+(ert-deftest gpuiterm-tests-frame-stats ()
+  "GPUI frame-pacing and cache statistics are exposed as an alist."
+  (skip-unless (eq (window-system) 'gpui))
+  (should (fboundp 'gpui-frame-stats))
+  (redisplay t)
+  (let ((stats (gpui-frame-stats)))
+    (should (listp stats))
+    (should (> (alist-get 'frames-painted stats) 0))
+    (dolist (key '(frames-painted last-paint-us avg-paint-us
+                   last-op-count fill-batches-merged
+                   glyph-cache-hits glyph-cache-misses
+                   glyph-cache-entries))
+      (let ((val (alist-get key stats)))
+        (should (integerp val))
+        (should (>= val 0))))))
+
 ;;; gpuiterm-tests.el ends here
