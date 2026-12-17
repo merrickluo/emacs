@@ -21,6 +21,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +53,8 @@ get_keysym_name (int keysym)
   return value;
 }
 
-static bool gpui_main_thread_active;
+static atomic_bool gpui_main_thread_active;
+static atomic_bool gpui_shutdown_requested;
 static int gpui_event_fd = -1;
 static bool any_help_event_p;
 #ifdef HAVE_EXT_MENU_BAR
@@ -172,20 +174,20 @@ gpui_main_entry (int argc, char **argv, int (*entry) (int, char **))
   if (pthread_attr_setstacksize (&attr, 32 * 1024 * 1024) != 0)
     pthread_attr_setstacksize (&attr, 16 * 1024 * 1024);
 
-  gpui_main_thread_active = true;
+  atomic_store_explicit (&gpui_main_thread_active, true, memory_order_release);
 
   pthread_t emacs_thread;
   int rc = pthread_create (&emacs_thread, &attr, gpui_emacs_thread_main, &ctx);
   pthread_attr_destroy (&attr);
   if (rc != 0)
     {
-      gpui_main_thread_active = false;
+      atomic_store_explicit (&gpui_main_thread_active, false, memory_order_release);
       pthread_sigmask (SIG_SETMASK, &orig_set, NULL);
       return entry (argc, argv);
     }
 
   gpui_rust_run_app ();
-  gpui_main_thread_active = false;
+  atomic_store_explicit (&gpui_main_thread_active, false, memory_order_release);
 
   pthread_join (emacs_thread, NULL);
   return ctx.status;
@@ -194,13 +196,15 @@ gpui_main_entry (int argc, char **argv, int (*entry) (int, char **))
 bool
 gpui_available_p (void)
 {
-  return gpui_main_thread_active;
+  return atomic_load_explicit (&gpui_main_thread_active, memory_order_acquire);
 }
 
 void
 gpui_shutdown_display (void)
 {
-  if (gpui_main_thread_active)
+  if (atomic_load_explicit (&gpui_main_thread_active, memory_order_acquire)
+      && !atomic_exchange_explicit (&gpui_shutdown_requested, true,
+				   memory_order_acq_rel))
     gpui_rust_shutdown ();
 }
 
