@@ -4668,6 +4668,19 @@ pub extern "C" fn gpui_rust_take_event_text(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_drop_event_text(text_id: u32) {
+    if text_id == 0 {
+        return;
+    }
+    let Some(rt) = runtime() else {
+        return;
+    };
+    if let Ok(mut map) = rt.event_texts.lock() {
+        map.remove(&text_id);
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_set_ime_cursor_rect(
     window_id: u64,
     x: i32,
@@ -4940,6 +4953,10 @@ mod tests {
         assert_eq!(copied, needed);
         assert_eq!(std::str::from_utf8(&buf).unwrap(), "Hello 世界");
         assert_eq!(gpui_rust_take_event_text(id, std::ptr::null_mut(), 0), 0);
+
+        let drop_id = store_event_text("discarded".to_string());
+        gpui_rust_drop_event_text(drop_id);
+        assert_eq!(gpui_rust_take_event_text(drop_id, std::ptr::null_mut(), 0), 0);
 
         assert_eq!(
             translate_keystroke(&ks("backtab", None, Modifiers::default())),

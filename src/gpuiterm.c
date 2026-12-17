@@ -421,6 +421,13 @@ gpui_emit_scroll_event (struct frame *f, struct gpui_event *ev,
   (*count)++;
 }
 
+static void
+gpui_discard_event_text (uint32_t text_id)
+{
+  if (text_id != 0)
+    gpui_rust_drop_event_text (text_id);
+}
+
 static Lisp_Object
 gpui_take_event_text_lisp (uint32_t text_id)
 {
@@ -737,7 +744,10 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 
 	case GPUI_EVENT_PREEDIT:
 	  if (!f)
-	    break;
+	    {
+	      gpui_discard_event_text (ev.code);
+	      break;
+	    }
 	  f = gpui_route_key_target (dpyinfo, f);
 	  inev.kind = PREEDIT_TEXT_EVENT;
 	  inev.code = 0;
@@ -753,7 +763,12 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  break;
 
 	case GPUI_EVENT_TEXT_COMMIT:
-	  if (!f || ev.code == 0)
+	  if (!f)
+	    {
+	      gpui_discard_event_text (ev.code);
+	      break;
+	    }
+	  if (ev.code == 0)
 	    break;
 	  f = gpui_route_key_target (dpyinfo, f);
 	  {
@@ -783,7 +798,12 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  break;
 
 	case GPUI_EVENT_DROP_FILES:
-	  if (!f || ev.code == 0)
+	  if (!f)
+	    {
+	      gpui_discard_event_text (ev.code);
+	      break;
+	    }
+	  if (ev.code == 0)
 	    break;
 	  {
 	    Lisp_Object files = gpui_take_event_paths_lisp (ev.code);

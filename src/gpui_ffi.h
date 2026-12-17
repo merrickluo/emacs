@@ -321,6 +321,7 @@ extern bool gpui_rust_take_full_redraw_request (uint64_t window_id);
 extern size_t gpui_rust_take_event_text (uint32_t text_id,
                                          uint8_t *out_buf,
                                          size_t cap);
+extern void gpui_rust_drop_event_text (uint32_t text_id);
 extern void gpui_rust_set_ime_cursor_rect (uint64_t window_id,
                                            int32_t x, int32_t y,
                                            int32_t width, int32_t height);
