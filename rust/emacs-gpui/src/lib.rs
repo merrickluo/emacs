@@ -317,6 +317,22 @@ enum ModalKeyOutcome {
     Dismissed,
 }
 
+fn cancel_modal_slots(
+    popup_menu: &mut Option<PopupMenuState>,
+    dialog: &mut Option<DialogState>,
+) -> bool {
+    let mut changed = false;
+    if let Some(menu) = popup_menu.take() {
+        resolve_reply(&menu.reply, -1);
+        changed = true;
+    }
+    if let Some(d) = dialog.take() {
+        resolve_reply(&d.reply, -1);
+        changed = true;
+    }
+    changed
+}
+
 fn apply_modal_key(
     dialog: &mut Option<DialogState>,
     popup_menu: &mut Option<PopupMenuState>,
@@ -1527,6 +1543,10 @@ impl EmacsWindowView {
 
     fn sort_children(&mut self) {
         self.child_frames.sort_by_key(|c| c.z_group);
+    }
+
+    fn cancel_modal(&mut self) -> bool {
+        cancel_modal_slots(&mut self.popup_menu, &mut self.dialog)
     }
 
     fn scroll_bars_for(&self, target_window_id: u64) -> &[ScrollBarState] {
@@ -2743,7 +2763,14 @@ async fn handle_commands(
                             ..Default::default()
                         },
                         move |window, cx| {
-                            window.on_window_should_close(cx, move |_window, _cx| {
+                            window.on_window_should_close(cx, move |window, cx| {
+                                if let Some(Some(view)) = window.root::<EmacsWindowView>() {
+                                    view.update(cx, |view, cx| {
+                                        if view.cancel_modal() {
+                                            cx.notify();
+                                        }
+                                    });
+                                }
                                 push_event(GpuiEvent {
                                     kind: GPUI_EVENT_CLOSE,
                                     window_id,
@@ -2926,12 +2953,7 @@ async fn handle_commands(
                 } else if let Some(handle) = windows.remove(&window_id) {
                     child_to_parent.retain(|_, &mut p| p != window_id);
                     let _ = handle.update(cx, |view, window, _| {
-                        if let Some(m) = view.popup_menu.take() {
-                            resolve_reply(&m.reply, -1);
-                        }
-                        if let Some(d) = view.dialog.take() {
-                            resolve_reply(&d.reply, -1);
-                        }
+                        view.cancel_modal();
                         window.remove_window();
                     });
                 }
@@ -3474,16 +3496,7 @@ async fn handle_commands(
                 let top_id = resolve_top_parent(&child_to_parent, window_id);
                 if let Some(handle) = windows.get(&top_id) {
                     let _ = handle.update(cx, |view, _, cx| {
-                        let mut changed = false;
-                        if let Some(m) = view.popup_menu.take() {
-                            resolve_reply(&m.reply, -1);
-                            changed = true;
-                        }
-                        if let Some(d) = view.dialog.take() {
-                            resolve_reply(&d.reply, -1);
-                            changed = true;
-                        }
-                        if changed {
+                        if view.cancel_modal() {
                             cx.notify();
                         }
                     });
@@ -3509,12 +3522,7 @@ async fn handle_commands(
                 pending.creating.clear();
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |view, window, _| {
-                        if let Some(m) = view.popup_menu.take() {
-                            resolve_reply(&m.reply, -1);
-                        }
-                        if let Some(d) = view.dialog.take() {
-                            resolve_reply(&d.reply, -1);
-                        }
+                        view.cancel_modal();
                         window.remove_window();
                     });
                 }
@@ -5393,6 +5401,41 @@ mod tests {
             try_wait_modal_reply(&reply, Duration::from_millis(50)),
             Some(-1)
         );
+    }
+
+    #[test]
+    fn cancelling_modal_state_resolves_all_replies() {
+        let popup_reply = new_modal_reply();
+        let dialog_reply = new_modal_reply();
+        let mut popup = Some(PopupMenuState {
+            x: 0,
+            y: 0,
+            title: String::new(),
+            items: vec![menu_item(5, -1, GPUI_MENU_ENABLED, "Open")],
+            open_submenu_id: None,
+            selected_idx: Some(0),
+            reply: popup_reply.clone(),
+        });
+        let mut dialog = Some(DialogState {
+            header: "Question".to_string(),
+            message: "Proceed?".to_string(),
+            buttons: vec![menu_item(0, -1, GPUI_MENU_ENABLED, "Yes")],
+            selected_idx: 0,
+            reply: dialog_reply.clone(),
+        });
+
+        assert!(cancel_modal_slots(&mut popup, &mut dialog));
+        assert!(popup.is_none());
+        assert!(dialog.is_none());
+        assert_eq!(
+            try_wait_modal_reply(&popup_reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+        assert_eq!(
+            try_wait_modal_reply(&dialog_reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+        assert!(!cancel_modal_slots(&mut popup, &mut dialog));
     }
 
     #[test]
