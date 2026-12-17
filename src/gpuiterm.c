@@ -1652,7 +1652,7 @@ static void
 gpui_sync_scroll_bars_now (struct frame *f);
 
 static void
-gpui_commit_frame (struct frame *f)
+gpui_commit_frame (struct frame *f, bool from_redisplay)
 {
   struct gpui_output *out = FRAME_OUTPUT_DATA (f);
   if (!out || !FRAME_GPUI_WINDOW (f))
@@ -1673,8 +1673,7 @@ gpui_commit_frame (struct frame *f)
   else if (out->pending_scene_reset)
     (void) gpui_rust_take_full_redraw_request (FRAME_GPUI_WINDOW (f));
 
-  bool do_clear = out->pending_clear
-    || (scene_reset && out->pending_ops_count >= 64);
+  bool do_clear = out->pending_clear || (scene_reset && from_redisplay);
   gpui_rust_commit_ops (FRAME_GPUI_WINDOW (f),
 			do_clear,
 			out->bg_rgb,
@@ -1699,7 +1698,7 @@ gpui_flush (struct frame *f)
   struct gpui_output *out = FRAME_OUTPUT_DATA (f);
   if (!out || out->update_depth > 0)
     return;
-  gpui_commit_frame (f);
+  gpui_commit_frame (f, false);
 }
 
 static void
@@ -1719,7 +1718,7 @@ gpui_update_end (struct frame *f)
   if (out->update_depth > 0)
     out->update_depth--;
   if (out->update_depth == 0)
-    gpui_commit_frame (f);
+    gpui_commit_frame (f, true);
 }
 
 static void
@@ -1727,7 +1726,7 @@ gpui_frame_up_to_date (struct frame *f)
 {
   struct gpui_output *out = FRAME_OUTPUT_DATA (f);
   if (out && out->update_depth == 0)
-    gpui_commit_frame (f);
+    gpui_commit_frame (f, true);
 }
 
 static void
