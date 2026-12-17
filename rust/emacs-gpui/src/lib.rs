@@ -131,18 +131,43 @@ fn resolve_reply(reply: &ModalReply, value: i32) {
     }
 }
 
-fn wait_modal_reply(reply: &ModalReply) -> i32 {
+const MODAL_REPLY_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn try_wait_modal_reply(reply: &ModalReply, timeout: Duration) -> Option<i32> {
     let (lock, cvar) = &**reply;
-    let Ok(mut guard) = lock.lock() else {
-        return -1;
-    };
-    while guard.is_none() {
-        let Ok(next) = cvar.wait(guard) else {
-            return -1;
-        };
+    let mut guard = lock.lock().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = *guard {
+            return Some(value);
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let (next, result) = cvar.wait_timeout(guard, remaining).ok()?;
         guard = next;
+        if result.timed_out() && guard.is_none() {
+            return None;
+        }
     }
-    guard.unwrap_or(-1)
+}
+
+fn wait_modal_reply_or_cancel(rt: &RuntimeState, window_id: u64, reply: &ModalReply) -> i32 {
+    match try_wait_modal_reply(reply, MODAL_REPLY_TIMEOUT) {
+        Some(value) => value,
+        None => {
+            let _ = rt
+                .cmd_tx
+                .send_blocking(GpuiCommand::CancelModal { window_id });
+            -1
+        }
+    }
+}
+
+fn run_modal_install(reply: &ModalReply, try_update: impl FnOnce() -> bool) -> bool {
+    let installed = try_update();
+    if !installed {
+        resolve_reply(reply, -1);
+    }
+    installed
 }
 
 #[derive(Clone)]
@@ -284,6 +309,103 @@ fn step_selectable_index(
         idx = (idx + step).rem_euclid(len);
     }
     None
+}
+
+enum ModalKeyOutcome {
+    NotModal,
+    Consumed,
+    Dismissed,
+}
+
+fn apply_modal_key(
+    dialog: &mut Option<DialogState>,
+    popup_menu: &mut Option<PopupMenuState>,
+    key: &str,
+    control: bool,
+) -> ModalKeyOutcome {
+    let cancel = key == "escape" || (control && key == "g");
+
+    if dialog.is_some() {
+        let mut dismiss = None;
+        if let Some(d) = dialog.as_mut() {
+            let len = d.buttons.len();
+            if cancel {
+                dismiss = Some(-1);
+            } else {
+                match key {
+                    "enter" | "return" => {
+                        dismiss = Some(d.buttons.get(d.selected_idx).map(|b| b.id).unwrap_or(-1));
+                    }
+                    "left" | "up" if len > 0 => {
+                        d.selected_idx = (d.selected_idx + len - 1) % len;
+                    }
+                    "right" | "down" | "tab" if len > 0 => {
+                        d.selected_idx = (d.selected_idx + 1) % len;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(value) = dismiss {
+            let d = dialog.take().unwrap();
+            resolve_reply(&d.reply, value);
+            return ModalKeyOutcome::Dismissed;
+        }
+        return ModalKeyOutcome::Consumed;
+    }
+
+    if popup_menu.is_none() {
+        return ModalKeyOutcome::NotModal;
+    }
+    let mut dismiss = None;
+    if control && key == "g" {
+        dismiss = Some(-1);
+    } else if let Some(menu) = popup_menu.as_mut() {
+        let root_items = children_for_parent(&menu.items, -1);
+        match key {
+            "escape" => {
+                if menu.open_submenu_id.take().is_none() {
+                    dismiss = Some(-1);
+                }
+            }
+            "up" | "down" => {
+                let delta = if key == "up" { -1 } else { 1 };
+                menu.selected_idx = step_selectable_index(&root_items, menu.selected_idx, delta);
+                menu.open_submenu_id = None;
+            }
+            "right" => {
+                if let Some(idx) = menu.selected_idx
+                    && let Some(item) = root_items.get(idx)
+                    && item.submenu()
+                    && item.enabled()
+                {
+                    menu.open_submenu_id = Some(item.id);
+                }
+            }
+            "left" => {
+                menu.open_submenu_id = None;
+            }
+            "enter" | "return" => {
+                if let Some(idx) = menu.selected_idx
+                    && let Some(item) = root_items.get(idx)
+                    && item.is_selectable()
+                {
+                    if item.submenu() {
+                        menu.open_submenu_id = Some(item.id);
+                    } else if item.id >= 0 {
+                        dismiss = Some(item.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(value) = dismiss {
+        let menu = popup_menu.take().unwrap();
+        resolve_reply(&menu.reply, value);
+        return ModalKeyOutcome::Dismissed;
+    }
+    ModalKeyOutcome::Consumed
 }
 
 pub const GPUI_CURSOR_DEFAULT: u32 = 0;
@@ -667,6 +789,121 @@ enum GpuiCommand {
     },
     SetTextRenderingMode(u32),
     Shutdown,
+    WindowOpened {
+        window_id: u64,
+        handle: Option<WindowHandle<EmacsWindowView>>,
+        focus_on_open: bool,
+    },
+    CancelModal {
+        window_id: u64,
+    },
+}
+
+#[derive(Default)]
+struct PendingWindowOps {
+    creating: HashSet<u64>,
+    queued: HashMap<u64, Vec<GpuiCommand>>,
+}
+
+impl PendingWindowOps {
+    fn begin_create(&mut self, window_id: u64) {
+        self.creating.insert(window_id);
+    }
+
+    #[cfg(test)]
+    fn is_creating(&self, window_id: u64) -> bool {
+        self.creating.contains(&window_id)
+    }
+
+    fn route(&mut self, cmd: GpuiCommand) -> Option<GpuiCommand> {
+        if let GpuiCommand::CreateWindow {
+            window_id,
+            parent_window_id,
+            ..
+        } = &cmd
+            && *parent_window_id != 0
+            && self.creating.contains(parent_window_id)
+        {
+            self.creating.insert(*window_id);
+            self.queued
+                .entry(*parent_window_id)
+                .or_default()
+                .push(cmd);
+            return None;
+        }
+        if let Some(key) = cmd.buffer_key()
+            && self.creating.contains(&key)
+        {
+            self.queued.entry(key).or_default().push(cmd);
+            return None;
+        }
+        Some(cmd)
+    }
+
+    fn finish_create(&mut self, window_id: u64) -> Vec<GpuiCommand> {
+        self.creating.remove(&window_id);
+        self.queued.remove(&window_id).unwrap_or_default()
+    }
+
+    fn abort_create(&mut self, window_id: u64) -> Vec<GpuiCommand> {
+        self.creating.remove(&window_id);
+        let queued = self.queued.remove(&window_id).unwrap_or_default();
+        let mut failed = Vec::new();
+        for cmd in queued {
+            if let GpuiCommand::CreateWindow {
+                window_id: child_id,
+                parent_window_id,
+                ..
+            } = &cmd
+                && *parent_window_id != 0
+            {
+                failed.extend(self.abort_create(*child_id));
+            }
+            failed.push(cmd);
+        }
+        failed
+    }
+}
+
+impl GpuiCommand {
+    fn buffer_key(&self) -> Option<u64> {
+        let window_id = match self {
+            GpuiCommand::DestroyWindow { window_id }
+            | GpuiCommand::SetTitle { window_id, .. }
+            | GpuiCommand::SetBackground { window_id, .. }
+            | GpuiCommand::ResizeWindow { window_id, .. }
+            | GpuiCommand::SetPosition { window_id, .. }
+            | GpuiCommand::SetVisible { window_id, .. }
+            | GpuiCommand::IconifyWindow { window_id }
+            | GpuiCommand::SetDecorations { window_id, .. }
+            | GpuiCommand::RaiseLower { window_id, .. }
+            | GpuiCommand::SetZGroup { window_id, .. }
+            | GpuiCommand::SetBorder { window_id, .. }
+            | GpuiCommand::ReparentWindow { window_id, .. }
+            | GpuiCommand::FocusWindow { window_id }
+            | GpuiCommand::SetCursor { window_id, .. }
+            | GpuiCommand::CommitScene { window_id, .. }
+            | GpuiCommand::SetImeCursorRect { window_id, .. }
+            | GpuiCommand::SetScrollBars { window_id, .. }
+            | GpuiCommand::ShowPopupMenu { window_id, .. }
+            | GpuiCommand::ShowDialog { window_id, .. }
+            | GpuiCommand::SetMenuBar { window_id, .. } => *window_id,
+            GpuiCommand::CreateWindow {
+                parent_window_id, ..
+            } => *parent_window_id,
+            _ => return None,
+        };
+        (window_id != 0).then_some(window_id)
+    }
+}
+
+fn resolve_failed_command(cmd: GpuiCommand) {
+    match cmd {
+        GpuiCommand::ShowPopupMenu { reply, .. } | GpuiCommand::ShowDialog { reply, .. } => {
+            resolve_reply(&reply, -1);
+        }
+        _ => {}
+    }
 }
 
 #[repr(C)]
@@ -1344,100 +1581,18 @@ impl EmacsWindowView {
         true
     }
 
-    fn handle_modal_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
-        if let Some(dialog) = self.dialog.as_mut() {
-            match key {
-                "escape" => {
-                    let reply = dialog.reply.clone();
-                    self.dialog = None;
-                    resolve_reply(&reply, -1);
-                    cx.notify();
-                }
-                "enter" | "return" => {
-                    let id = dialog
-                        .buttons
-                        .get(dialog.selected_idx)
-                        .map(|b| b.id)
-                        .unwrap_or(-1);
-                    let reply = dialog.reply.clone();
-                    self.dialog = None;
-                    resolve_reply(&reply, id);
-                    cx.notify();
-                }
-                "left" | "up" if !dialog.buttons.is_empty() => {
-                    let len = dialog.buttons.len();
-                    dialog.selected_idx = (dialog.selected_idx + len - 1) % len;
-                    cx.notify();
-                }
-                "right" | "down" | "tab" if !dialog.buttons.is_empty() => {
-                    dialog.selected_idx = (dialog.selected_idx + 1) % dialog.buttons.len();
-                    cx.notify();
-                }
-                _ => {}
-            }
-            return true;
-        }
-
-        let Some(menu) = self.popup_menu.as_mut() else {
-            return false;
-        };
-        let root_items = children_for_parent(&menu.items, -1);
-        match key {
-            "escape" => {
-                if menu.open_submenu_id.take().is_some() {
-                    cx.notify();
-                } else {
-                    let reply = menu.reply.clone();
-                    self.popup_menu = None;
-                    resolve_reply(&reply, -1);
-                    cx.notify();
-                }
-            }
-            "up" => {
-                menu.selected_idx = step_selectable_index(&root_items, menu.selected_idx, -1);
-                menu.open_submenu_id = None;
+    fn handle_modal_key(&mut self, key: &str, control: bool, cx: &mut Context<Self>) -> bool {
+        match apply_modal_key(&mut self.dialog, &mut self.popup_menu, key, control) {
+            ModalKeyOutcome::NotModal => false,
+            ModalKeyOutcome::Consumed => {
                 cx.notify();
+                true
             }
-            "down" => {
-                menu.selected_idx = step_selectable_index(&root_items, menu.selected_idx, 1);
-                menu.open_submenu_id = None;
+            ModalKeyOutcome::Dismissed => {
                 cx.notify();
+                true
             }
-            "right" => {
-                if let Some(idx) = menu.selected_idx
-                    && let Some(item) = root_items.get(idx)
-                    && item.submenu()
-                    && item.enabled()
-                {
-                    menu.open_submenu_id = Some(item.id);
-                    cx.notify();
-                }
-            }
-            "left" => {
-                if menu.open_submenu_id.take().is_some() {
-                    cx.notify();
-                }
-            }
-            "enter" | "return" => {
-                if let Some(idx) = menu.selected_idx
-                    && let Some(item) = root_items.get(idx)
-                    && item.is_selectable()
-                {
-                    if item.submenu() {
-                        menu.open_submenu_id = Some(item.id);
-                        cx.notify();
-                    } else if item.id >= 0 {
-                        let chosen = item.id;
-                        let reply = menu.reply.clone();
-                        self.popup_menu = None;
-                        resolve_reply(&reply, chosen);
-                        cx.notify();
-                    }
-                }
-            }
-            _ => {}
         }
-        true
     }
 }
 
@@ -1946,7 +2101,11 @@ impl Render for EmacsWindowView {
                 .size_full(),
             )
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
-                if this.handle_modal_key(event.keystroke.key.as_str(), cx) {
+                if this.handle_modal_key(
+                    event.keystroke.key.as_str(),
+                    event.keystroke.modifiers.control,
+                    cx,
+                ) {
                     cx.stop_propagation();
                     return;
                 }
@@ -2451,8 +2610,21 @@ async fn handle_commands(
     let mut windows: HashMap<u64, WindowHandle<EmacsWindowView>> = HashMap::new();
     let mut child_to_parent: HashMap<u64, u64> = HashMap::new();
     let mut last_menu_bar: Option<(u64, Vec<PopupMenuItem>)> = None;
+    let mut pending = PendingWindowOps::default();
+    let mut inbox: VecDeque<GpuiCommand> = VecDeque::new();
 
-    while let Ok(cmd) = cmd_rx.recv().await {
+    loop {
+        let cmd = if let Some(cmd) = inbox.pop_front() {
+            cmd
+        } else {
+            match cmd_rx.recv().await {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        };
+        let Some(cmd) = pending.route(cmd) else {
+            continue;
+        };
         match cmd {
             GpuiCommand::CreateWindow {
                 window_id,
@@ -2508,6 +2680,16 @@ async fn handle_commands(
                             cx.notify();
                         });
                         child_to_parent.insert(window_id, top_id);
+                        let queued = pending.finish_create(window_id);
+                        for cmd in queued.into_iter().rev() {
+                            inbox.push_front(cmd);
+                        }
+                    } else {
+                        push_event(GpuiEvent {
+                            kind: GPUI_EVENT_CLOSE,
+                            window_id,
+                            ..Default::default()
+                        });
                     }
                     continue;
                 }
@@ -2671,9 +2853,29 @@ async fn handle_commands(
                         },
                     )
                 });
-                let result = open_task.await;
-
-                if let Ok(handle) = result {
+                let Some(rt) = runtime() else {
+                    continue;
+                };
+                let cmd_tx = rt.cmd_tx.clone();
+                pending.begin_create(window_id);
+                cx.spawn(async move |_cx| {
+                    let handle = open_task.await.ok();
+                    let _ = cmd_tx
+                        .send(GpuiCommand::WindowOpened {
+                            window_id,
+                            handle,
+                            focus_on_open,
+                        })
+                        .await;
+                })
+                .detach();
+            }
+            GpuiCommand::WindowOpened {
+                window_id,
+                handle,
+                focus_on_open,
+            } => {
+                if let Some(handle) = handle {
                     windows.insert(window_id, handle);
                     if focus_on_open {
                         let _ = cx.update(|cx| cx.activate(true));
@@ -2684,6 +2886,19 @@ async fn handle_commands(
                             ..Default::default()
                         });
                     }
+                    let queued = pending.finish_create(window_id);
+                    for cmd in queued.into_iter().rev() {
+                        inbox.push_front(cmd);
+                    }
+                } else {
+                    for cmd in pending.abort_create(window_id) {
+                        resolve_failed_command(cmd);
+                    }
+                    push_event(GpuiEvent {
+                        kind: GPUI_EVENT_CLOSE,
+                        window_id,
+                        ..Default::default()
+                    });
                 }
             }
             GpuiCommand::DestroyWindow { window_id } => {
@@ -3178,20 +3393,25 @@ async fn handle_commands(
                     let roots = children_for_parent(&items, -1);
                     step_selectable_index(&roots, None, 1)
                 };
-                let _ = handle.update(cx, |view, _, cx| {
-                    if let Some(prev) = view.popup_menu.take() {
-                        resolve_reply(&prev.reply, -1);
-                    }
-                    view.popup_menu = Some(PopupMenuState {
-                        x: x + ox,
-                        y: y + oy,
-                        title,
-                        items,
-                        open_submenu_id: None,
-                        selected_idx: first_sel,
-                        reply,
-                    });
-                    cx.notify();
+                let reply_for_install = reply.clone();
+                run_modal_install(&reply_for_install, || {
+                    handle
+                        .update(cx, |view, _, cx| {
+                            if let Some(prev) = view.popup_menu.take() {
+                                resolve_reply(&prev.reply, -1);
+                            }
+                            view.popup_menu = Some(PopupMenuState {
+                                x: x + ox,
+                                y: y + oy,
+                                title,
+                                items,
+                                open_submenu_id: None,
+                                selected_idx: first_sel,
+                                reply,
+                            });
+                            cx.notify();
+                        })
+                        .is_ok()
                 });
             }
             GpuiCommand::ShowDialog {
@@ -3207,21 +3427,26 @@ async fn handle_commands(
                     continue;
                 };
                 let first_enabled = buttons.iter().position(|b| b.enabled()).unwrap_or(0);
-                let _ = handle.update(cx, |view, _, cx| {
-                    if let Some(prev) = view.dialog.take() {
-                        resolve_reply(&prev.reply, -1);
-                    }
-                    if let Some(m) = view.popup_menu.take() {
-                        resolve_reply(&m.reply, -1);
-                    }
-                    view.dialog = Some(DialogState {
-                        header,
-                        message,
-                        buttons,
-                        selected_idx: first_enabled,
-                        reply,
-                    });
-                    cx.notify();
+                let reply_for_install = reply.clone();
+                run_modal_install(&reply_for_install, || {
+                    handle
+                        .update(cx, |view, _, cx| {
+                            if let Some(prev) = view.dialog.take() {
+                                resolve_reply(&prev.reply, -1);
+                            }
+                            if let Some(m) = view.popup_menu.take() {
+                                resolve_reply(&m.reply, -1);
+                            }
+                            view.dialog = Some(DialogState {
+                                header,
+                                message,
+                                buttons,
+                                selected_idx: first_enabled,
+                                reply,
+                            });
+                            cx.notify();
+                        })
+                        .is_ok()
                 });
             }
             GpuiCommand::SetMenuBar { window_id, items } => {
@@ -3236,6 +3461,25 @@ async fn handle_commands(
                     let _ = cx.update(|cx| cx.set_menus(menus));
                 }
             }
+            GpuiCommand::CancelModal { window_id } => {
+                let top_id = resolve_top_parent(&child_to_parent, window_id);
+                if let Some(handle) = windows.get(&top_id) {
+                    let _ = handle.update(cx, |view, _, cx| {
+                        let mut changed = false;
+                        if let Some(m) = view.popup_menu.take() {
+                            resolve_reply(&m.reply, -1);
+                            changed = true;
+                        }
+                        if let Some(d) = view.dialog.take() {
+                            resolve_reply(&d.reply, -1);
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                }
+            }
             GpuiCommand::SetTextRenderingMode(mode) => {
                 let trm = match mode {
                     1 => gpui::TextRenderingMode::Subpixel,
@@ -3248,6 +3492,12 @@ async fn handle_commands(
                 });
             }
             GpuiCommand::Shutdown => {
+                for (_, cmds) in pending.queued.drain() {
+                    for cmd in cmds {
+                        resolve_failed_command(cmd);
+                    }
+                }
+                pending.creating.clear();
                 for (_, handle) in windows.drain() {
                     let _ = handle.update(cx, |view, window, _| {
                         if let Some(m) = view.popup_menu.take() {
@@ -3683,7 +3933,7 @@ pub extern "C" fn gpui_rust_show_popup_menu(
     {
         return -1;
     }
-    wait_modal_reply(&reply)
+    wait_modal_reply_or_cancel(rt, window_id, &reply)
 }
 
 #[unsafe(no_mangle)]
@@ -3733,7 +3983,7 @@ pub extern "C" fn gpui_rust_show_dialog(
     {
         return -1;
     }
-    wait_modal_reply(&reply)
+    wait_modal_reply_or_cancel(rt, window_id, &reply)
 }
 
 #[unsafe(no_mangle)]
@@ -4912,7 +5162,223 @@ mod tests {
         let reply = new_modal_reply();
         resolve_reply(&reply, 27);
         resolve_reply(&reply, 99);
-        assert_eq!(wait_modal_reply(&reply), 27);
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(100)),
+            Some(27)
+        );
+    }
+
+    fn menu_item(id: i32, parent_id: i32, flags: u32, label: &str) -> PopupMenuItem {
+        PopupMenuItem {
+            id,
+            parent_id,
+            flags,
+            label: label.to_string(),
+            shortcut: String::new(),
+        }
+    }
+
+    #[test]
+    fn ctrl_g_cancels_modal_dialog_and_popup_menu() {
+        let dialog_reply = new_modal_reply();
+        let mut dialog = Some(DialogState {
+            header: "Question".to_string(),
+            message: "Proceed?".to_string(),
+            buttons: vec![menu_item(0, -1, GPUI_MENU_ENABLED, "Yes")],
+            selected_idx: 0,
+            reply: dialog_reply.clone(),
+        });
+        let mut popup = None;
+
+        let outcome = apply_modal_key(&mut dialog, &mut popup, "g", true);
+        assert!(matches!(outcome, ModalKeyOutcome::Dismissed));
+        assert!(dialog.is_none());
+        assert_eq!(
+            try_wait_modal_reply(&dialog_reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+
+        let menu_reply = new_modal_reply();
+        let mut dialog = None;
+        let mut popup = Some(PopupMenuState {
+            x: 0,
+            y: 0,
+            title: String::new(),
+            items: vec![menu_item(5, -1, GPUI_MENU_ENABLED, "Open")],
+            open_submenu_id: None,
+            selected_idx: Some(0),
+            reply: menu_reply.clone(),
+        });
+
+        let outcome = apply_modal_key(&mut dialog, &mut popup, "g", true);
+        assert!(matches!(outcome, ModalKeyOutcome::Dismissed));
+        assert!(popup.is_none());
+        assert_eq!(
+            try_wait_modal_reply(&menu_reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+    }
+
+    fn window_create_cmd(window_id: u64, parent_window_id: u64) -> GpuiCommand {
+        GpuiCommand::CreateWindow {
+            window_id,
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+            title: String::new(),
+            bg_rgb: 0,
+            border_rgb: 0,
+            border_width: 0,
+            parent_window_id,
+            undecorated: false,
+            no_accept_focus: false,
+            no_focus_on_map: false,
+            visible: true,
+            z_group: -1,
+            override_redirect: false,
+        }
+    }
+
+    #[test]
+    fn pending_window_creation_defers_only_commands_for_creating_windows() {
+        let mut pending = PendingWindowOps::default();
+        pending.begin_create(42);
+        assert!(
+            pending
+                .route(GpuiCommand::SetTitle {
+                    window_id: 42,
+                    title: "a".into(),
+                })
+                .is_none()
+        );
+        assert!(pending.route(window_create_cmd(43, 42)).is_none());
+        assert!(
+            pending
+                .route(GpuiCommand::SetBackground {
+                    window_id: 43,
+                    bg_rgb: 1,
+                })
+                .is_none()
+        );
+        assert!(
+            pending
+                .route(GpuiCommand::SetTitle {
+                    window_id: 7,
+                    title: "other".into(),
+                })
+                .is_some()
+        );
+        assert!(
+            pending
+                .route(GpuiCommand::SetTextRenderingMode(2))
+                .is_some()
+        );
+        assert!(pending.is_creating(43));
+
+        let queued = pending.finish_create(42);
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(
+            &queued[0],
+            GpuiCommand::SetTitle { window_id: 42, .. }
+        ));
+        assert!(matches!(
+            &queued[1],
+            GpuiCommand::CreateWindow {
+                window_id: 43,
+                parent_window_id: 42,
+                ..
+            }
+        ));
+        assert!(pending.is_creating(43));
+        assert!(
+            pending
+                .route(GpuiCommand::SetTitle {
+                    window_id: 42,
+                    title: "now".into(),
+                })
+                .is_some()
+        );
+
+        let child_queued = pending.finish_create(43);
+        assert_eq!(child_queued.len(), 1);
+        assert!(matches!(
+            &child_queued[0],
+            GpuiCommand::SetBackground { window_id: 43, .. }
+        ));
+    }
+
+    #[test]
+    fn failed_window_creation_resolves_deferred_modal_replies() {
+        let mut pending = PendingWindowOps::default();
+        pending.begin_create(10);
+        let reply = new_modal_reply();
+        assert!(pending.route(window_create_cmd(11, 10)).is_none());
+        assert!(
+            pending
+                .route(GpuiCommand::ShowPopupMenu {
+                    window_id: 11,
+                    x: 0,
+                    y: 0,
+                    title: String::new(),
+                    items: vec![menu_item(5, -1, GPUI_MENU_ENABLED, "Open")],
+                    reply: reply.clone(),
+                })
+                .is_none()
+        );
+
+        let failed = pending.abort_create(10);
+        assert!(failed.len() >= 2);
+        for cmd in failed {
+            resolve_failed_command(cmd);
+        }
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+        assert!(!pending.is_creating(10));
+        assert!(!pending.is_creating(11));
+    }
+
+    #[test]
+    fn failed_command_resolves_dialog_reply() {
+        let reply = new_modal_reply();
+        resolve_failed_command(GpuiCommand::ShowDialog {
+            window_id: 1,
+            header: String::new(),
+            message: String::new(),
+            buttons: vec![menu_item(0, -1, GPUI_MENU_ENABLED, "Ok")],
+            reply: reply.clone(),
+        });
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn failed_modal_install_resolves_reply_so_emacs_never_hangs() {
+        let reply = new_modal_reply();
+        assert!(!run_modal_install(&reply, || false));
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(50)),
+            Some(-1)
+        );
+    }
+
+    #[test]
+    fn successful_modal_install_keeps_reply_pending_until_user_chooses() {
+        let reply = new_modal_reply();
+        assert!(run_modal_install(&reply, || true));
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(20)),
+            None
+        );
+        resolve_reply(&reply, 7);
+        assert_eq!(
+            try_wait_modal_reply(&reply, Duration::from_millis(100)),
+            Some(7)
+        );
     }
 
     #[test]
