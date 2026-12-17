@@ -4066,9 +4066,12 @@ pub extern "C" fn gpui_rust_poll_event(out_event: *mut GpuiEvent) -> bool {
     let Some(rt) = runtime() else {
         return false;
     };
-    let next = rt.events.lock().ok().and_then(|mut q| q.pop_front());
-    match next {
+    let Ok(mut queue) = rt.events.lock() else {
+        return false;
+    };
+    match queue.pop_front() {
         Some(ev) => {
+            drop(queue);
             if !out_event.is_null() {
                 unsafe { *out_event = ev };
             }
@@ -5438,6 +5441,37 @@ mod tests {
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
 
         wakeup.close();
+    }
+
+    #[test]
+    fn poll_event_keeps_wakeup_readable_until_queue_is_empty() {
+        let rt = init_runtime().expect("runtime must initialize");
+        let mut ev = GpuiEvent::default();
+        while gpui_rust_poll_event(&mut ev) {}
+        let mut pfd = libc::pollfd {
+            fd: rt.wakeup.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+
+        push_event(GpuiEvent {
+            kind: GPUI_EVENT_KEY,
+            ..Default::default()
+        });
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        assert!(gpui_rust_poll_event(&mut ev));
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        assert!(!gpui_rust_poll_event(&mut ev));
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+
+        push_event(GpuiEvent {
+            kind: GPUI_EVENT_KEY,
+            ..Default::default()
+        });
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        assert!(gpui_rust_poll_event(&mut ev));
+        assert!(!gpui_rust_poll_event(&mut ev));
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
     }
 
     #[test]
