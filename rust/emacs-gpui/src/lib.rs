@@ -2466,8 +2466,9 @@ impl Render for EmacsWindowView {
             root = root.child(
                 deferred(
                     div()
+                        .absolute()
+                        .inset_0()
                         .occlude()
-                        .size_full()
                         .flex()
                         .items_center()
                         .justify_center()
