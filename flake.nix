@@ -1,11 +1,10 @@
 {
   description = "GNU Emacs with an experimental GPUI (Rust) frontend";
 
-  # Uncomment after creating your Cachix binary cache and replacing <public-key>:
-  # nixConfig = {
-  #   extra-substituters = [ "https://emacs-gpui.cachix.org" ];
-  #   extra-trusted-public-keys = [ "emacs-gpui.cachix.org-1:<public-key>" ];
-  # };
+  nixConfig = {
+    extra-substituters = [ "https://emacs-gpui.cachix.org" ];
+    extra-trusted-public-keys = [ "emacs-gpui.cachix.org-1:JSccT6NCPtLclN4meYR4tP1N33M5yvL1Wn+39OJBmsk=" ];
+  };
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

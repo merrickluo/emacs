@@ -115,6 +115,19 @@ stdenv.mkDerivation {
     elif [ -e "$NIX_BUILD_TOP/.cargo/config.toml" ]; then
       cp "$NIX_BUILD_TOP/.cargo/config.toml" "$CARGO_HOME/config.toml"
     fi
+  ''
+  + lib.optionalString isDarwin ''
+    vendor_dir="$NIX_BUILD_TOP/cargo-vendor-dir"
+    if [ -d "$vendor_dir" ]; then
+      rm -f "$vendor_dir/.cargo/config.toml"
+      for cfg in "$CARGO_HOME/config.toml" "$PWD/.cargo/config.toml" "$NIX_BUILD_TOP/.cargo/config.toml"; do
+        if [ -e "$cfg" ]; then
+          chmod u+w "$cfg"
+          substituteInPlace "$cfg" \
+            --replace-quiet 'directory = "cargo-vendor-dir"' "directory = \"$vendor_dir\""
+        fi
+      done
+    fi
   '';
 
   buildPhase = ''
