@@ -8,8 +8,18 @@ You can install or run it directly with Nix:
   nix profile install github:merrickluo/emacs/feature/gpui
   nix run github:merrickluo/emacs/feature/gpui
 
+Nix binary cache (Cachix): set repository secret CACHIX_AUTH_TOKEN (and
+optional variable CACHIX_CACHE_NAME, default 'emacs-gpui') for
+.github/workflows/nix-cache.yml, then uncomment nixConfig in flake.nix
+with your Cachix public key.
+
+For faster local Rust iteration during development:
+
+  make GPUI_CARGO_PROFILE=debug
+
 Or install on macOS with Homebrew:
 
+  brew install merrickluo/tap/emacs-gpui
   brew install --HEAD merrickluo/tap/emacs-gpui
 
 ----------------------------------------------------------------------

@@ -1,7 +1,23 @@
 {
   lib,
   stdenv,
-  src,
+  callPackage,
+  emacsSrc ? lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.difference ../. (
+      lib.fileset.unions [
+        (lib.fileset.maybeMissing ../.github)
+        (lib.fileset.maybeMissing ../GPUI_PLAN.md)
+        (lib.fileset.maybeMissing ../README)
+        (lib.fileset.maybeMissing ../flake.nix)
+        (lib.fileset.maybeMissing ../flake.lock)
+        (lib.fileset.maybeMissing ../nix)
+        (lib.fileset.maybeMissing ../rust)
+        (lib.fileset.maybeMissing ../test)
+      ]
+    );
+  },
+  emacs-gpui-lib ? callPackage ./gpui-lib.nix { },
   apple-sdk,
   autoreconfHook,
   pkg-config,
@@ -13,10 +29,6 @@
   darwin,
   patchelf,
   addDriverRunpath,
-  rustc,
-  cargo,
-  rustPlatform,
-  rustPackages_1_100 ? null,
   emacsPackagesFor,
   gettext,
   mailcap,
@@ -59,6 +71,7 @@
 
   # Boolean flags
   withNativeCompilation ? stdenv.buildPlatform.canExecute stdenv.hostPlatform,
+  withNativeCompAot ? withNativeCompilation,
   withCsrc ? true,
   withDbus ? stdenv.hostPlatform.isLinux,
   withGpm ? stdenv.hostPlatform.isLinux,
@@ -119,13 +132,6 @@ let
     fontconfig
   ];
 
-  useRust1100 =
-    rustPackages_1_100 != null && lib.versionOlder rustc.version "1.100.0";
-  rustcPkg = if useRust1100 then rustPackages_1_100.rustc else rustc;
-  cargoPkg = if useRust1100 then rustPackages_1_100.cargo else cargo;
-  rustPlatformPkg =
-    if useRust1100 then rustPackages_1_100.rustPlatform else rustPlatform;
-
   baseFontsConf = makeFontsConf {
     fontDirectories = [ dejavu_fonts ];
   };
@@ -148,12 +154,7 @@ stdenv.mkDerivation (finalAttrs: {
   pname = "emacs-gpui";
   version = "32.0.50";
 
-  inherit src;
-
-  cargoDeps = rustPlatformPkg.importCargoLock {
-    lockFile = ../rust/emacs-gpui/Cargo.lock;
-  };
-  cargoRoot = "rust/emacs-gpui";
+  src = emacsSrc;
 
   postPatch = ''
     rm -fr .git
@@ -198,9 +199,6 @@ stdenv.mkDerivation (finalAttrs: {
     pkg-config
     texinfo
     makeWrapper
-    rustcPkg
-    cargoPkg
-    rustPlatformPkg.cargoSetupHook
   ]
   ++ lib.optionals isLinux [
     patchelf
@@ -211,6 +209,7 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   buildInputs = [
+    emacs-gpui-lib
     gnutls
     (lib.getDev harfbuzz)
     libxml2
@@ -254,16 +253,9 @@ stdenv.mkDerivation (finalAttrs: {
 
   hardeningDisable = [ "format" ];
 
-  preConfigure = ''
-    export CARGO_HOME="$TMPDIR/cargo"
-    if [ -e "$NIX_BUILD_TOP/.cargo/config.toml" ]; then
-      mkdir -p "$CARGO_HOME"
-      cp "$NIX_BUILD_TOP/.cargo/config.toml" "$CARGO_HOME/config.toml"
-    fi
-  '';
-
   configureFlags = [
     "--with-gpui"
+    "--with-gpui-libdir=${emacs-gpui-lib}/lib"
     "--with-modules"
     "--disable-build-details"
     "--with-rsvg"
@@ -287,13 +279,13 @@ stdenv.mkDerivation (finalAttrs: {
 
   __structuredAttrs = true;
 
-  env = {
-    CARGO_NET_OFFLINE = "true";
-  }
-  // lib.optionalAttrs withNativeCompilation {
-    NATIVE_FULL_AOT = "1";
-    LIBRARY_PATH = lib.concatStringsSep ":" libGccJitLibraryPaths;
-  };
+  env =
+    lib.optionalAttrs withNativeCompilation {
+      LIBRARY_PATH = lib.concatStringsSep ":" libGccJitLibraryPaths;
+    }
+    // lib.optionalAttrs (withNativeCompilation && withNativeCompAot) {
+      NATIVE_FULL_AOT = "1";
+    };
 
   enableParallelBuilding = true;
 
@@ -303,6 +295,9 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   postInstall = ''
+    ln -sf "${emacs-gpui-lib}/lib/libemacs_gpui${stdenv.hostPlatform.extensions.sharedLibrary}" \
+      "$out/lib/libemacs_gpui${stdenv.hostPlatform.extensions.sharedLibrary}"
+
     mkdir -p $out/share/emacs/site-lisp
     cp ${siteStart} $out/share/emacs/site-lisp/site-start.el
 
@@ -320,13 +315,15 @@ stdenv.mkDerivation (finalAttrs: {
       echo '((nil . ((tags-file-name . "TAGS"))))' > $dstdir/.dir-locals.el
     done
   ''
-  + lib.optionalString withNativeCompilation ''
+  + lib.optionalString (withNativeCompilation && withNativeCompAot) ''
     echo "Generating native-compiled trampolines..."
     $out/bin/emacs --batch --eval "(mapatoms (lambda (s) \
       (when (subr-primitive-p (symbol-function s)) (print s))))" \
       | xargs -n $((1000/NIX_BUILD_CORES + 1)) -P $NIX_BUILD_CORES \
         $out/bin/emacs --batch -l comp --eval "(while argv \
           (comp-trampoline-compile (intern (pop argv))))"
+  ''
+  + lib.optionalString withNativeCompilation ''
     $out/bin/emacs --batch \
       --eval "(add-to-list 'native-comp-eln-load-path \"$out/lib/emacs/$siteVersionDir/native-lisp\")" \
       -f batch-native-compile $out/share/emacs/site-lisp/site-start.el
@@ -353,8 +350,7 @@ stdenv.mkDerivation (finalAttrs: {
   postFixup = lib.optionalString isLinux ''
     emacs_bin="$(realpath "$out/bin/emacs")"
     patchelf --add-rpath "${runtimeLibs}" "$emacs_bin"
-    patchelf --add-rpath "${runtimeLibs}" "$out/lib/libemacs_gpui.so"
-    addDriverRunpath "$emacs_bin" "$out/lib/libemacs_gpui.so"
+    addDriverRunpath "$emacs_bin"
     wrapProgram "$emacs_bin" \
       --run 'if [ -z "''${FONTCONFIG_FILE:-}" ] && [ ! -e /etc/fonts/fonts.conf ]; then export FONTCONFIG_FILE="${fallbackFontsConf}"; fi'
   '';
@@ -362,7 +358,7 @@ stdenv.mkDerivation (finalAttrs: {
   setupHook = ./setup-hook.sh;
 
   passthru = {
-    inherit withNativeCompilation withTreeSitter;
+    inherit withNativeCompilation withNativeCompAot withTreeSitter emacs-gpui-lib;
     withXwidgets = false;
     pkgs = lib.recurseIntoAttrs (emacsPackagesFor finalAttrs.finalPackage);
   };

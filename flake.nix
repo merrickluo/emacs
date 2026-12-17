@@ -1,6 +1,12 @@
 {
   description = "GNU Emacs with an experimental GPUI (Rust) frontend";
 
+  # Uncomment after creating your Cachix binary cache and replacing <public-key>:
+  # nixConfig = {
+  #   extra-substituters = [ "https://emacs-gpui.cachix.org" ];
+  #   extra-trusted-public-keys = [ "emacs-gpui.cachix.org-1:<public-key>" ];
+  # };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     fenix = {
@@ -18,10 +24,13 @@
       packages = forAllSystems (system:
         let
           pkgs = import nixpkgs { inherit system; };
-          emacs-gpui = pkgs.callPackage ./nix/package.nix { src = self; };
+          emacs-gpui-lib = pkgs.callPackage ./nix/gpui-lib.nix { };
+          emacs-gpui = pkgs.callPackage ./nix/package.nix {
+            inherit emacs-gpui-lib;
+          };
         in
         {
-          inherit emacs-gpui;
+          inherit emacs-gpui emacs-gpui-lib;
           default = emacs-gpui;
         });
 
@@ -32,8 +41,11 @@
         };
       });
 
-      overlays.default = final: _prev: {
-        emacs-gpui = final.callPackage ./nix/package.nix { src = self; };
+      overlays.default = final: _prev: rec {
+        emacs-gpui-lib = final.callPackage ./nix/gpui-lib.nix { };
+        emacs-gpui = final.callPackage ./nix/package.nix {
+          inherit emacs-gpui-lib;
+        };
       };
 
       devShells = forAllSystems (system:

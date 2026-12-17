@@ -1,0 +1,58 @@
+name: Nix Binary Cache
+
+on:
+  push:
+    branches: [feature/gpui]
+  pull_request:
+    branches: [feature/gpui]
+  workflow_dispatch:
+
+concurrency:
+  group: nix-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.system }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            system: x86_64-linux
+          - os: macos-15
+            system: aarch64-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Setup Cachix
+        if: ${{ secrets.CACHIX_AUTH_TOKEN != '' }}
+        uses: cachix/cachix-action@v16
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME || 'emacs-gpui' }}
+          authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
+          extraPullNames: ${{ vars.CACHIX_CACHE_NAME || 'emacs-gpui' }}
+
+      - name: Build Rust GPUI library (libemacs_gpui)
+        run: |
+          nix build --accept-flake-config --print-build-logs \
+            .#packages.${{ matrix.system }}.emacs-gpui-lib
+
+      - name: Build Emacs GPUI
+        run: |
+          nix build --accept-flake-config --print-build-logs \
+            .#packages.${{ matrix.system }}.default
+
+      - name: Smoke test Emacs
+        run: |
+          ./result/bin/emacs --batch \
+            --eval "(princ (list emacs-version (featurep 'gpui) (native-comp-available-p)))"

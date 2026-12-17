@@ -573,6 +573,10 @@ On by default on macOS.])],[],[with_ns=maybe])
 OPTION_DEFAULT_OFF([w32], [use native MS Windows GUI in a Cygwin build])
 OPTION_DEFAULT_OFF([pgtk], [use GTK to support window systems other than X])
 OPTION_DEFAULT_OFF([gpui], [use GPUI window system])
+AC_ARG_WITH([gpui-libdir],
+  [AS_HELP_STRING([--with-gpui-libdir=DIR],
+    [use a prebuilt libemacs_gpui shared library from DIR instead of invoking cargo])],
+  [with_gpui_libdir=$withval], [with_gpui_libdir=no])
 
 OPTION_DEFAULT_ON([gpm],[don't use -lgpm for mouse support on a GNU/Linux console])
 OPTION_DEFAULT_IFAVAILABLE([dbus],[compile with D-Bus support])
@@ -3136,6 +3140,7 @@ RUSTC=
 GPUI_OBJ=
 GPUI_LIBS=
 GPUI_CFLAGS=
+GPUI_LIBDIR=
 
 case "${window_system}" in
   x11 )
@@ -3186,10 +3191,14 @@ dnl use the toolkit if we have gtk, or X11R5 or newer.
     USE_X_TOOLKIT=none
     HAVE_GPUI=yes
     AC_DEFINE([HAVE_GPUI], [1], [Define to 1 if using the GPUI window system.])
-    AC_CHECK_PROGS([CARGO], [cargo])
-    AC_CHECK_PROGS([RUSTC], [rustc])
-    if test -z "$CARGO" || test -z "$RUSTC"; then
-      AC_MSG_ERROR([--with-gpui requires cargo and rustc in PATH])
+    if test "x$with_gpui_libdir" != "xno" && test -n "$with_gpui_libdir"; then
+      GPUI_LIBDIR="$with_gpui_libdir"
+    else
+      AC_CHECK_PROGS([CARGO], [cargo])
+      AC_CHECK_PROGS([RUSTC], [rustc])
+      if test -z "$CARGO" || test -z "$RUSTC"; then
+        AC_MSG_ERROR([--with-gpui requires cargo and rustc in PATH])
+      fi
     fi
     case "${opsys}" in
       darwin )
@@ -3213,6 +3222,7 @@ AC_SUBST([CARGO])
 AC_SUBST([GPUI_OBJ])
 AC_SUBST([GPUI_LIBS])
 AC_SUBST([GPUI_CFLAGS])
+AC_SUBST([GPUI_LIBDIR])
 
 if test "$window_system" = none && test "X$with_x" != "Xno"; then
    AC_CHECK_PROG([HAVE_XSERVER], [X], [true], [false])

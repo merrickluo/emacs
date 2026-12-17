@@ -112,6 +112,7 @@ HAVE_NATIVE_COMP = @HAVE_NATIVE_COMP@
 HAVE_BE_APP = @HAVE_BE_APP@
 HAVE_PGTK = @HAVE_PGTK@
 HAVE_GPUI = @HAVE_GPUI@
+GPUI_LIBDIR = @GPUI_LIBDIR@
 DYNAMIC_LIB_SUFFIX = @DYNAMIC_LIB_SUFFIX@
 GPUI_CARGO_PROFILE ?= release
 HAVE_GSETTINGS = @HAVE_GSETTINGS@
@@ -631,7 +632,11 @@ ifeq (${HAVE_BE_APP},yes)
 endif
 ifeq (${HAVE_GPUI},yes)
 	umask 022; ${MKDIR_P} "$(DESTDIR)${libdir}"
+ifneq (${GPUI_LIBDIR},)
+	${INSTALL_PROGRAM} "$(GPUI_LIBDIR)/libemacs_gpui${DYNAMIC_LIB_SUFFIX}" "$(DESTDIR)${libdir}/libemacs_gpui${DYNAMIC_LIB_SUFFIX}"
+else
 	${INSTALL_PROGRAM} $(srcdir)/rust/emacs-gpui/target/$(GPUI_CARGO_PROFILE)/libemacs_gpui${DYNAMIC_LIB_SUFFIX} "$(DESTDIR)${libdir}/libemacs_gpui${DYNAMIC_LIB_SUFFIX}"
+endif
 endif
 ifeq (${DUMPING},pdumper)
 ifeq (${HAVE_BE_APP},yes)
