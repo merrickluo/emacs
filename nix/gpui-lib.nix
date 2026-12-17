@@ -107,35 +107,35 @@ stdenv.mkDerivation {
 
   env.CARGO_NET_OFFLINE = "true";
 
-  preConfigure = ''
-    export CARGO_HOME="$TMPDIR/cargo"
-    mkdir -p "$CARGO_HOME"
-    if [ -e "$PWD/.cargo/config.toml" ]; then
-      cp "$PWD/.cargo/config.toml" "$CARGO_HOME/config.toml"
-    elif [ -e "$NIX_BUILD_TOP/.cargo/config.toml" ]; then
-      cp "$NIX_BUILD_TOP/.cargo/config.toml" "$CARGO_HOME/config.toml"
-    fi
-  ''
-  + lib.optionalString isDarwin ''
-    vendor_dir="$NIX_BUILD_TOP/cargo-vendor-dir"
-    if [ -d "$vendor_dir" ]; then
-      gpui_dir="$(find "$vendor_dir" -maxdepth 1 -type d -name 'gpui-[0-9]*' | head -n 1)"
-      apple_build_rs="$(find "$vendor_dir" -maxdepth 2 -path '*/gpui_platform_apple-*/build.rs' | head -n 1)"
-      if [ -n "$gpui_dir" ] && [ -n "$apple_build_rs" ]; then
-        chmod u+w "$apple_build_rs"
-        substituteInPlace "$apple_build_rs" \
-          --replace-fail 'manifest_dir.join("../gpui")' "PathBuf::from(\"$gpui_dir\")"
-      fi
-      rm -f "$vendor_dir/.cargo/config.toml"
-      for cfg in "$CARGO_HOME/config.toml" "$PWD/.cargo/config.toml" "$NIX_BUILD_TOP/.cargo/config.toml"; do
-        if [ -e "$cfg" ]; then
-          chmod u+w "$cfg"
-          substituteInPlace "$cfg" \
-            --replace-quiet 'directory = "cargo-vendor-dir"' "directory = \"$vendor_dir\""
+  preConfigure =
+    if isDarwin then
+      ''
+        export CARGO_HOME="$TMPDIR/cargo"
+        mkdir -p "$CARGO_HOME"
+
+        # Upstream gpui_platform_apple 0.3.0 falls back to `cargo metadata`
+        # when `../gpui` is absent, which fails offline trying to resolve
+        # gpui's unvendored dev-dependency (`gpui_bench_metrics`). Point its
+        # build script directly at the vendored gpui crate instead.
+        vendor_dir="$NIX_BUILD_TOP/cargo-vendor-dir"
+        gpui_dir="$(find "$vendor_dir" -maxdepth 1 -type d -name 'gpui-[0-9]*' | head -n 1)"
+        apple_build_rs="$(find "$vendor_dir" -maxdepth 2 -path '*/gpui_platform_apple-*/build.rs' | head -n 1)"
+        if [ -n "$gpui_dir" ] && [ -n "$apple_build_rs" ]; then
+          chmod u+w "$apple_build_rs"
+          substituteInPlace "$apple_build_rs" \
+            --replace-fail 'manifest_dir.join("../gpui")' "PathBuf::from(\"$gpui_dir\")"
         fi
-      done
-    fi
-  '';
+      ''
+    else
+      ''
+        export CARGO_HOME="$TMPDIR/cargo"
+        mkdir -p "$CARGO_HOME"
+        if [ -e "$PWD/.cargo/config.toml" ]; then
+          cp "$PWD/.cargo/config.toml" "$CARGO_HOME/config.toml"
+        elif [ -e "$NIX_BUILD_TOP/.cargo/config.toml" ]; then
+          cp "$NIX_BUILD_TOP/.cargo/config.toml" "$CARGO_HOME/config.toml"
+        fi
+      '';
 
   buildPhase = ''
     runHook preBuild
