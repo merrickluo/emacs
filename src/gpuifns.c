@@ -370,9 +370,11 @@ static void
 gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
 {
   int nlines;
+  int olines = FRAME_MENU_BAR_LINES (f);
+  int old_height = FRAME_MENU_BAR_HEIGHT (f);
 
   ((void) oldval);
-  if (FRAME_TOOLTIP_P (f) || FRAME_MINIBUF_ONLY_P (f))
+  if (FRAME_TOOLTIP_P (f) || FRAME_MINIBUF_ONLY_P (f) || FRAME_PARENT_FRAME (f))
     return;
 
   if (RANGED_FIXNUMP (0, value, INT_MAX))
@@ -380,7 +382,30 @@ gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
   else
     nlines = 0;
 
+  fset_redisplay (f);
   FRAME_MENU_BAR_LINES (f) = nlines;
+  FRAME_MENU_BAR_HEIGHT (f) = nlines * FRAME_LINE_HEIGHT (f);
+
+  if (nlines != olines || FRAME_MENU_BAR_HEIGHT (f) != old_height)
+    {
+      if (FRAME_GPUI_WINDOW (f) && nlines == 0)
+	{
+	  clear_frame (f);
+	  clear_current_matrices (f);
+	}
+
+      if (nlines == 0 && WINDOWP (f->menu_bar_window))
+	clear_glyph_matrix (XWINDOW (f->menu_bar_window)->current_matrix);
+
+      adjust_frame_size (f, -1, -1, 3, true, Qmenu_bar_lines);
+      adjust_frame_glyphs (f);
+      SET_FRAME_GARBAGED (f);
+
+      if (FRAME_GPUI_WINDOW (f))
+	gpui_clear_under_internal_border (f);
+    }
+  else
+    adjust_frame_glyphs (f);
 }
 
 void

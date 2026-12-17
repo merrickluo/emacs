@@ -8,6 +8,10 @@ You can install or run it directly with Nix:
   nix profile install github:merrickluo/emacs/feature/gpui
   nix run github:merrickluo/emacs/feature/gpui
 
+Or install on macOS with Homebrew:
+
+  brew install --HEAD merrickluo/tap/emacs-gpui
+
 ----------------------------------------------------------------------
 
 Copyright (C) 2001-2026 Free Software Foundation, Inc.
