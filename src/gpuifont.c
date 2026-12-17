@@ -32,11 +32,34 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include "gpui_ffi.h"
 #include "gpuiterm.h"
 
+#define GPUIFONT_ASCII_MAX 128
+#define GPUIFONT_CACHE_SLOTS 64
+
+struct gpuifont_char_slot
+{
+  uint32_t codepoint;
+  uint8_t state; /* 0 = empty, 1 = absent, 2 = present */
+  uint8_t pad[3];
+};
+
+struct gpuifont_metric_slot
+{
+  struct font_metrics metrics;
+  uint32_t codepoint;
+  uint8_t state; /* 0 = empty, 1 = populated */
+  uint8_t pad[3];
+};
+
 struct gpuifont_info
 {
   struct font font;
   uint32_t handle;
   uint8_t is_monospace;
+  uint8_t ascii_ok[GPUIFONT_ASCII_MAX];
+  uint8_t ascii_metric_state[GPUIFONT_ASCII_MAX];
+  struct font_metrics ascii_metrics[GPUIFONT_ASCII_MAX];
+  struct gpuifont_char_slot char_slots[GPUIFONT_CACHE_SLOTS];
+  struct gpuifont_metric_slot metric_slots[GPUIFONT_CACHE_SLOTS];
 };
 
 static Lisp_Object gpuifont_cache;
@@ -47,6 +70,99 @@ gpuifont_get_handle (struct font *font)
   if (!font || font->driver != &gpuifont_driver)
     return 0;
   return ((struct gpuifont_info *) font)->handle;
+}
+
+static struct gpuifont_info *
+gpuifont_get_info (struct font *font)
+{
+  if (!font || font->driver != &gpuifont_driver)
+    return NULL;
+  return (struct gpuifont_info *) font;
+}
+
+static unsigned
+gpuifont_cache_slot (uint32_t codepoint)
+{
+  return (codepoint * 2654435761u) & (GPUIFONT_CACHE_SLOTS - 1);
+}
+
+static void
+gpuifont_init_cache (struct gpuifont_info *info)
+{
+  memset (info->ascii_ok, 0, sizeof info->ascii_ok);
+  memset (info->ascii_metric_state, 0, sizeof info->ascii_metric_state);
+  memset (info->char_slots, 0, sizeof info->char_slots);
+  memset (info->metric_slots, 0, sizeof info->metric_slots);
+}
+
+#define GPUIFONT_FAMILY_CACHE_SLOTS 1024
+
+struct gpuifont_family_cache_entry
+{
+  uint64_t hash;
+  uint32_t codepoint;
+  uint8_t state; /* 0 = empty, 1 = absent, 2 = present */
+  char family[56];
+};
+
+static struct gpuifont_family_cache_entry
+  gpuifont_family_cache[GPUIFONT_FAMILY_CACHE_SLOTS];
+
+static uint64_t
+gpuifont_family_hash (const char *family, uint32_t codepoint)
+{
+  uint64_t h = 1469598103934665603ull;
+  for (const unsigned char *p = (const unsigned char *) family; *p; p++)
+    {
+      h ^= *p;
+      h *= 1099511628211ull;
+    }
+  h ^= codepoint;
+  h *= 1099511628211ull;
+  return h;
+}
+
+static bool
+gpuifont_family_has_char_cached (const char *family, uint32_t codepoint)
+{
+  size_t len = strlen (family);
+  uint64_t h = gpuifont_family_hash (family, codepoint);
+  struct gpuifont_family_cache_entry *e
+    = &gpuifont_family_cache[h & (GPUIFONT_FAMILY_CACHE_SLOTS - 1)];
+  if (e->state != 0 && e->hash == h && e->codepoint == codepoint
+      && len < sizeof e->family && memcmp (e->family, family, len + 1) == 0)
+    return e->state == 2;
+  bool found = gpui_rust_font_family_has_char (family, codepoint) != 0;
+  if (len < sizeof e->family)
+    {
+      e->hash = h;
+      e->codepoint = codepoint;
+      memcpy (e->family, family, len + 1);
+      e->state = found ? 2 : 1;
+    }
+  return found;
+}
+
+static bool
+gpuifont_info_has_char (struct gpuifont_info *info, uint32_t codepoint)
+{
+  if (codepoint < GPUIFONT_ASCII_MAX)
+    {
+      uint8_t st = info->ascii_ok[codepoint];
+      if (st != 0)
+        return st == 2;
+      bool ok = gpui_rust_font_has_char (info->handle, codepoint);
+      info->ascii_ok[codepoint] = ok ? 2 : 1;
+      return ok;
+    }
+  unsigned slot = gpuifont_cache_slot (codepoint);
+  struct gpuifont_char_slot *s = &info->char_slots[slot];
+  if (s->state != 0 && s->codepoint == codepoint)
+    return s->state == 2;
+  bool ok = gpui_rust_font_has_char (info->handle, codepoint);
+  s->codepoint = codepoint;
+  s->state = ok ? 2 : 1;
+  return ok;
 }
 
 static Lisp_Object
@@ -507,6 +623,7 @@ gpuifont_open (struct frame *f, Lisp_Object font_entity, int pixel_size)
 
   info->handle = metrics.font_handle;
   info->is_monospace = metrics.is_monospace;
+  gpuifont_init_cache (info);
 
   font->driver = &gpuifont_driver;
   font->encoding_charset = -1;
@@ -575,15 +692,16 @@ gpuifont_has_char (Lisp_Object font, int c)
       Lisp_Object family = AREF (font, FONT_FAMILY_INDEX);
       if (!SYMBOLP (family) || NILP (family))
 	return 0;
-      return gpui_rust_font_family_has_char (SSDATA (SYMBOL_NAME (family)),
-					     (uint32_t) c) ? 1 : 0;
+      return gpuifont_family_has_char_cached (SSDATA (SYMBOL_NAME (family)),
+					      (uint32_t) c) ? 1 : 0;
     }
   if (!FONT_OBJECT_P (font))
     return 0;
-  uint32_t handle = gpuifont_get_handle (XFONT_OBJECT (font));
-  if (handle == 0)
+  struct font *fobj = XFONT_OBJECT (font);
+  struct gpuifont_info *info = gpuifont_get_info (fobj);
+  if (!info || info->handle == 0)
     return 0;
-  return gpui_rust_font_has_char (handle, (uint32_t) c) ? 1 : 0;
+  return gpuifont_info_has_char (info, (uint32_t) c) ? 1 : 0;
 }
 
 static unsigned int
@@ -591,10 +709,10 @@ gpuifont_encode_char (struct font *font, int c)
 {
   if (c < 0)
     return FONT_INVALID_CODE;
-  uint32_t handle = gpuifont_get_handle (font);
-  if (handle == 0)
+  struct gpuifont_info *info = gpuifont_get_info (font);
+  if (!info || info->handle == 0)
     return FONT_INVALID_CODE;
-  return gpui_rust_font_has_char (handle, (uint32_t) c)
+  return gpuifont_info_has_char (info, (uint32_t) c)
     ? (unsigned int) c
     : FONT_INVALID_CODE;
 }
@@ -616,6 +734,32 @@ gpuifont_text_extents (struct font *font, const unsigned int *code,
     }
 
   uint32_t handle = gpuifont_get_handle (font);
+  struct gpuifont_info *info = gpuifont_get_info (font);
+  uint32_t single_cp = 0;
+  bool single = nglyphs == 1 && code && info && info->handle != 0;
+  if (single)
+    {
+      single_cp = (uint32_t) code[0];
+      if (single_cp < GPUIFONT_ASCII_MAX)
+        {
+          if (info->ascii_metric_state[single_cp])
+            {
+              *metrics = info->ascii_metrics[single_cp];
+              return;
+            }
+        }
+      else
+        {
+          unsigned slot = gpuifont_cache_slot (single_cp);
+          struct gpuifont_metric_slot *s = &info->metric_slots[slot];
+          if (s->state != 0 && s->codepoint == single_cp)
+            {
+              *metrics = s->metrics;
+              return;
+            }
+        }
+    }
+
   uint32_t stack_buf[256];
   uint32_t *cps = stack_buf;
   if (nglyphs > (int) (sizeof stack_buf / sizeof stack_buf[0]))
@@ -635,6 +779,23 @@ gpuifont_text_extents (struct font *font, const unsigned int *code,
   metrics->rbearing = ext.rbearing;
   metrics->ascent = ext.ascent;
   metrics->descent = ext.descent;
+
+  if (single)
+    {
+      if (single_cp < GPUIFONT_ASCII_MAX)
+        {
+          info->ascii_metrics[single_cp] = *metrics;
+          info->ascii_metric_state[single_cp] = 1;
+        }
+      else
+        {
+          unsigned slot = gpuifont_cache_slot (single_cp);
+          struct gpuifont_metric_slot *s = &info->metric_slots[slot];
+          s->codepoint = single_cp;
+          s->state = 1;
+          s->metrics = *metrics;
+        }
+    }
 }
 
 static int

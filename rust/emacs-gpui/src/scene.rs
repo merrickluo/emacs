@@ -358,6 +358,7 @@ impl SceneOp {
 #[derive(Clone, Default)]
 pub struct WindowScene {
     pub ops: Rc<Vec<SceneOp>>,
+    commits_since_compact: u32,
 }
 
 impl WindowScene {
@@ -367,6 +368,7 @@ impl WindowScene {
             Self::apply_seq(&mut next, new_ops);
             let merged = compact_fills(&mut next);
             self.ops = Rc::new(next);
+            self.commits_since_compact = 0;
             return merged;
         }
         if new_ops.is_empty() {
@@ -378,9 +380,13 @@ impl WindowScene {
             .any(|op| matches!(op, SceneOp::CopyRect { .. }));
         let existing = Rc::make_mut(&mut self.ops);
         Self::apply_seq(existing, new_ops);
+        self.commits_since_compact = self.commits_since_compact.saturating_add(1);
 
-        if existing.len() > 300 || (had_copy && existing.len() > 120) {
+        if self.commits_since_compact >= 8
+            && (existing.len() > 300 || (had_copy && existing.len() > 120))
+        {
             compact_occluded_ops(existing);
+            self.commits_since_compact = 0;
         }
         compact_fills(existing)
     }
@@ -1095,9 +1101,16 @@ fn paint_single_op(
             );
             let origin_x = px((*x + ox) as f32);
             let base_y = px((*baseline_y + oy) as f32);
+            let bytes = text.as_bytes();
             for run in &layout.runs {
                 let mut cluster: Option<(usize, f32, f32)> = None;
                 for glyph in &run.glyphs {
+                    if bytes
+                        .get(glyph.index)
+                        .is_some_and(|b| b.is_ascii_whitespace())
+                    {
+                        continue;
+                    }
                     let gx = match char_x.as_deref() {
                         Some(xs) => px(snapped_glyph_x(
                             xs,

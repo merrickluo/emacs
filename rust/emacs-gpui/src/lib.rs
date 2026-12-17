@@ -2,7 +2,7 @@ mod fonts;
 mod scene;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::ops::Range;
 use std::os::fd::RawFd;
@@ -926,6 +926,7 @@ struct RuntimeState {
     clipboard_cache: Mutex<ClipboardSlot>,
     primary_cache: Mutex<ClipboardSlot>,
     frame_stats: Mutex<FrameStatsTracker>,
+    full_redraw_requests: Mutex<HashSet<u64>>,
     start_instant: Instant,
     text_system: OnceLock<Arc<TextSystem>>,
     fonts: Mutex<FontRegistry>,
@@ -961,6 +962,7 @@ fn init_runtime() -> Result<&'static RuntimeState, i32> {
         clipboard_cache: Mutex::new(ClipboardSlot::default()),
         primary_cache: Mutex::new(ClipboardSlot::default()),
         frame_stats: Mutex::new(FrameStatsTracker::default()),
+        full_redraw_requests: Mutex::new(HashSet::new()),
         start_instant: Instant::now(),
         text_system: OnceLock::new(),
         fonts: Mutex::new(FontRegistry::new()),
@@ -3004,17 +3006,34 @@ async fn handle_commands(
                 clear_bg_rgb,
                 ops,
             } => {
+                let incoming_len = ops.len();
                 if let Some(handle) = windows.get(&window_id) {
                     let _ = handle.update(cx, |view, _, cx| {
                         if clear_all {
                             view.bg_rgb = clear_bg_rgb;
                         }
                         let merged = view.scene.apply_commit(clear_all, ops);
-                        if merged > 0
-                            && let Some(rt) = runtime()
-                            && let Ok(mut tracker) = rt.frame_stats.lock()
-                        {
-                            tracker.record_merge(merged);
+                        let scene_len = view.scene.ops.len();
+                        if let Some(rt) = runtime() {
+                            if clear_all {
+                                if let Ok(mut set) = rt.full_redraw_requests.lock() {
+                                    set.remove(&window_id);
+                                }
+                            } else if incoming_len >= 32
+                                && scene_len > 1200
+                                && scene_len > incoming_len.saturating_mul(2)
+                                && let Ok(mut set) = rt.full_redraw_requests.lock()
+                            {
+                                // Partial redraws leave stale retained ops around;
+                                // ask Emacs for a clean full redraw before overdraw
+                                // and compaction cost grow further.
+                                set.insert(window_id);
+                            }
+                            if merged > 0
+                                && let Ok(mut tracker) = rt.frame_stats.lock()
+                            {
+                                tracker.record_merge(merged);
+                            }
                         }
                         cx.notify();
                     });
@@ -3735,6 +3754,17 @@ pub extern "C" fn gpui_rust_get_frame_stats(out: *mut GpuiFrameStats) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_take_full_redraw_request(window_id: u64) -> bool {
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    rt.full_redraw_requests
+        .lock()
+        .map(|mut set| set.remove(&window_id))
+        .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_get_monitors(
     out_monitors: *mut GpuiMonitorInfo,
     max_count: usize,
@@ -3977,14 +4007,17 @@ pub extern "C" fn gpui_rust_font_family_has_char(family: *const c_char, codepoin
     let Some(ts) = rt.text_system.get() else {
         return 0;
     };
-    let requested = cstr_to_string(family, "");
+    let Ok(requested) = (unsafe { CStr::from_ptr(family) }).to_str() else {
+        return 0;
+    };
+    let requested = requested.trim();
     if requested.is_empty() {
         return 0;
     }
     let found = rt
         .fonts
         .lock()
-        .map(|mut reg| reg.family_has_char(ts, &requested, codepoint))
+        .map(|mut reg| reg.family_has_char(ts, requested, codepoint))
         .unwrap_or(false);
     i32::from(found)
 }

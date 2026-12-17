@@ -112,11 +112,13 @@ pub struct FontRegistry {
     families_loaded: bool,
     fontdb: Option<fontdb::Database>,
     faces_cache: HashMap<String, Vec<GpuiFontFaceInfo>>,
-    family_char_cache: HashMap<(String, u32), bool>,
+    family_ids: HashMap<String, usize>,
+    family_names: Vec<String>,
+    family_chars: Vec<HashMap<u32, bool>>,
     #[cfg(target_os = "linux")]
-    fc_charsets: HashMap<String, Option<linux_fontconfig::CachedFcCharSet>>,
+    fc_charsets: Vec<Option<Option<linux_fontconfig::CachedFcCharSet>>>,
     #[cfg(target_os = "macos")]
-    ct_charsets: HashMap<String, Option<macos_coretext::CachedCfCharSet>>,
+    ct_charsets: Vec<Option<Option<macos_coretext::CachedCfCharSet>>>,
 }
 
 impl Default for FontRegistry {
@@ -134,11 +136,13 @@ impl FontRegistry {
             families_loaded: false,
             fontdb: None,
             faces_cache: HashMap::new(),
-            family_char_cache: HashMap::new(),
+            family_ids: HashMap::new(),
+            family_names: Vec::new(),
+            family_chars: Vec::new(),
             #[cfg(target_os = "linux")]
-            fc_charsets: HashMap::new(),
+            fc_charsets: Vec::new(),
             #[cfg(target_os = "macos")]
-            ct_charsets: HashMap::new(),
+            ct_charsets: Vec::new(),
         }
     }
 
@@ -458,59 +462,85 @@ impl FontRegistry {
         self.lookup_char_metric(text_system, handle, codepoint).is_some()
     }
 
-    pub fn family_has_char(
-        &mut self,
-        text_system: &Arc<TextSystem>,
-        requested_family: &str,
-        codepoint: u32,
-    ) -> bool {
-        let resolved = {
-            let names = self.ensure_families(text_system);
-            resolve_family_name_system(names, requested_family)
-        };
-        self.family_has_char_resolved(&resolved, codepoint)
+    fn family_id_for_resolved(&mut self, resolved: &str) -> usize {
+        if let Some(&id) = self.family_ids.get(resolved) {
+            return id;
+        }
+        let id = self.family_names.len();
+        self.family_names.push(resolved.to_string());
+        self.family_chars.push(HashMap::new());
+        #[cfg(target_os = "linux")]
+        self.fc_charsets.push(None);
+        #[cfg(target_os = "macos")]
+        self.ct_charsets.push(None);
+        self.family_ids.insert(resolved.to_string(), id);
+        id
     }
 
-    fn family_has_char_resolved(&mut self, resolved: &str, codepoint: u32) -> bool {
+    fn family_has_char_cached(&mut self, id: usize, codepoint: u32) -> bool {
         if char::from_u32(codepoint).is_none() {
             return false;
         }
-        let key_family = resolved.to_ascii_lowercase();
-        let cache_key = (key_family.clone(), codepoint);
-        if let Some(&cached) = self.family_char_cache.get(&cache_key) {
+        if let Some(&cached) = self.family_chars[id].get(&codepoint) {
             return cached;
         }
+        let resolved = self.family_names[id].clone();
 
         let mut os_hit: Option<bool> = None;
 
         #[cfg(target_os = "linux")]
         {
-            if !self.fc_charsets.contains_key(&key_family) {
-                let cs = linux_fontconfig::family_charset(resolved);
-                self.fc_charsets.insert(key_family.clone(), cs);
+            if self.fc_charsets[id].is_none() {
+                let cs = linux_fontconfig::family_charset(&resolved);
+                self.fc_charsets[id] = Some(cs);
             }
-            if let Some(Some(cs)) = self.fc_charsets.get(&key_family) {
+            if let Some(Some(cs)) = self.fc_charsets[id].as_ref() {
                 os_hit = Some(cs.has_char(codepoint));
             }
         }
 
         #[cfg(target_os = "macos")]
         {
-            if !self.ct_charsets.contains_key(&key_family) {
-                let cs = macos_coretext::family_charset(resolved);
-                self.ct_charsets.insert(key_family.clone(), cs);
+            if self.ct_charsets[id].is_none() {
+                let cs = macos_coretext::family_charset(&resolved);
+                self.ct_charsets[id] = Some(cs);
             }
-            if let Some(Some(cs)) = self.ct_charsets.get(&key_family) {
+            if let Some(Some(cs)) = self.ct_charsets[id].as_ref() {
                 os_hit = Some(cs.has_char(codepoint));
             }
         }
 
         let found = os_hit.unwrap_or_else(|| {
             let db = self.ensure_fontdb();
-            fontdb_family_has_char(db, resolved, codepoint)
+            fontdb_family_has_char(db, &resolved, codepoint)
         });
-        self.family_char_cache.insert(cache_key, found);
+        self.family_chars[id].insert(codepoint, found);
         found
+    }
+
+    pub fn family_has_char(
+        &mut self,
+        text_system: &Arc<TextSystem>,
+        requested_family: &str,
+        codepoint: u32,
+    ) -> bool {
+        let id = if let Some(&id) = self.family_ids.get(requested_family) {
+            id
+        } else {
+            let resolved = {
+                let names = self.ensure_families(text_system);
+                resolve_family_name_system(names, requested_family)
+            };
+            let id = self.family_id_for_resolved(&resolved);
+            self.family_ids.insert(requested_family.to_string(), id);
+            id
+        };
+        self.family_has_char_cached(id, codepoint)
+    }
+
+    fn family_has_char_resolved(&mut self, resolved: &str, codepoint: u32) -> bool {
+        let id = self.family_id_for_resolved(resolved);
+        self.family_has_char_cached(id, codepoint)
     }
 
     fn family_satisfies_chars(

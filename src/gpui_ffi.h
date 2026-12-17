@@ -316,6 +316,7 @@ extern uint64_t gpui_rust_image_upload (uint32_t width, uint32_t height,
                                         const uint8_t *bgra_pixels,
                                         size_t byte_len);
 extern void gpui_rust_image_release (uint64_t image_id);
+extern bool gpui_rust_take_full_redraw_request (uint64_t window_id);
 
 extern size_t gpui_rust_take_event_text (uint32_t text_id,
                                          uint8_t *out_buf,
