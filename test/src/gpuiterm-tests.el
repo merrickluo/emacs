@@ -295,4 +295,30 @@
         (should (= (aref info 2) (font-get fobj :size))))))
   (should (eq (gpui-set-text-rendering-mode 'grayscale) 'grayscale)))
 
+(ert-deftest gpuiterm-tests-bold-and-italic-fonts ()
+  "Bold and italic faces resolve distinct font weights/slants instead of overstrike."
+  (skip-unless (eq (window-system) 'gpui))
+  (redisplay t)
+  (let* ((def-font (with-temp-buffer
+                     (insert "a")
+                     (set-window-buffer (selected-window) (current-buffer))
+                     (redisplay t)
+                     (font-at 1)))
+         (fam (and def-font (symbol-name (font-get def-font :family))))
+         (bold-candidates (and fam (list-fonts (font-spec :family fam :weight 'bold))))
+         (italic-candidates (and fam (or (list-fonts (font-spec :family fam :slant 'italic))
+                                         (list-fonts (font-spec :family fam :slant 'oblique))))))
+    (should fam)
+    (should bold-candidates)
+    (with-temp-buffer
+      (insert (propertize "b" 'face 'bold)
+              (propertize "i" 'face 'italic))
+      (set-window-buffer (selected-window) (current-buffer))
+      (redisplay t)
+      (let ((bold-weight (font-get (font-at 1) :weight)))
+        (should (memq bold-weight '(bold semi-bold extra-bold ultra-bold heavy black))))
+      (when italic-candidates
+        (let ((it-slant (font-get (font-at 2) :slant)))
+          (should (memq it-slant '(italic oblique))))))))
+
 ;;; gpuiterm-tests.el ends here

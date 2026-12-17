@@ -75,6 +75,16 @@ pub struct GpuiGlyphExtents {
     pub descent: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuiFontFaceInfo {
+    pub weight: i32,
+    pub slant: i32,
+    pub width: i32,
+    pub is_monospace: u8,
+    pub _pad: [u8; 3],
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CachedCharMetric {
     width: i32,
@@ -101,6 +111,7 @@ pub struct FontRegistry {
     families: Vec<String>,
     families_loaded: bool,
     fontdb: Option<fontdb::Database>,
+    faces_cache: HashMap<String, Vec<GpuiFontFaceInfo>>,
 }
 
 impl Default for FontRegistry {
@@ -117,6 +128,7 @@ impl FontRegistry {
             families: Vec::new(),
             families_loaded: false,
             fontdb: None,
+            faces_cache: HashMap::new(),
         }
     }
 
@@ -144,6 +156,61 @@ impl FontRegistry {
         self.ensure_families(text_system)
             .get(index)
             .map(String::as_str)
+    }
+
+    pub fn list_faces(
+        &mut self,
+        text_system: &Arc<TextSystem>,
+        requested_family: &str,
+    ) -> &[GpuiFontFaceInfo] {
+        let resolved = {
+            let names = self.ensure_families(text_system);
+            resolve_family_name(names, requested_family)
+        };
+        let key = resolved.to_ascii_lowercase();
+        if !self.faces_cache.contains_key(&key) {
+            let mut faces = {
+                let db = self.ensure_fontdb();
+                collect_faces_for_family(db, &resolved)
+            };
+            if faces.is_empty() {
+                faces = vec![
+                    GpuiFontFaceInfo {
+                        weight: 80,
+                        slant: 100,
+                        width: 100,
+                        is_monospace: 0,
+                        _pad: [0; 3],
+                    },
+                    GpuiFontFaceInfo {
+                        weight: 200,
+                        slant: 100,
+                        width: 100,
+                        is_monospace: 0,
+                        _pad: [0; 3],
+                    },
+                    GpuiFontFaceInfo {
+                        weight: 80,
+                        slant: 200,
+                        width: 100,
+                        is_monospace: 0,
+                        _pad: [0; 3],
+                    },
+                    GpuiFontFaceInfo {
+                        weight: 200,
+                        slant: 200,
+                        width: 100,
+                        is_monospace: 0,
+                        _pad: [0; 3],
+                    },
+                ];
+            }
+            self.faces_cache.insert(key.clone(), faces);
+        }
+        self.faces_cache
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     pub fn open_font(
@@ -637,7 +704,7 @@ pub fn rasterize_swash_glyph(
 }
 
 fn map_emacs_weight_u16(weight: i32) -> u16 {
-    if weight <= 0 {
+    if weight < 0 {
         400
     } else if weight <= 20 {
         100
@@ -658,6 +725,111 @@ fn map_emacs_weight_u16(weight: i32) -> u16 {
     } else {
         900
     }
+}
+
+fn css_weight_to_emacs(w: u16) -> i32 {
+    if w <= 150 {
+        0
+    } else if w <= 250 {
+        40
+    } else if w <= 350 {
+        50
+    } else if w <= 450 {
+        80
+    } else if w <= 550 {
+        100
+    } else if w <= 650 {
+        180
+    } else if w <= 750 {
+        200
+    } else if w <= 850 {
+        205
+    } else {
+        210
+    }
+}
+
+fn fontdb_style_to_emacs(style: fontdb::Style) -> i32 {
+    match style {
+        fontdb::Style::Normal => 100,
+        fontdb::Style::Italic => 200,
+        fontdb::Style::Oblique => 210,
+    }
+}
+
+fn fontdb_stretch_to_emacs(stretch: fontdb::Stretch) -> i32 {
+    match stretch {
+        fontdb::Stretch::UltraCondensed => 50,
+        fontdb::Stretch::ExtraCondensed => 63,
+        fontdb::Stretch::Condensed => 75,
+        fontdb::Stretch::SemiCondensed => 87,
+        fontdb::Stretch::Normal => 100,
+        fontdb::Stretch::SemiExpanded => 113,
+        fontdb::Stretch::Expanded => 125,
+        fontdb::Stretch::ExtraExpanded => 150,
+        fontdb::Stretch::UltraExpanded => 200,
+    }
+}
+
+fn collect_faces_for_family(db: &fontdb::Database, family: &str) -> Vec<GpuiFontFaceInfo> {
+    let mut matched_ids = Vec::new();
+    let mut faces = Vec::new();
+
+    for face in db.faces() {
+        if face
+            .families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(family))
+        {
+            let info = GpuiFontFaceInfo {
+                weight: css_weight_to_emacs(face.weight.0),
+                slant: fontdb_style_to_emacs(face.style),
+                width: fontdb_stretch_to_emacs(face.stretch),
+                is_monospace: u8::from(face.monospaced),
+                _pad: [0; 3],
+            };
+            matched_ids.push((face.id, info));
+            faces.push(info);
+        }
+    }
+
+    if !matched_ids.is_empty() {
+        let mut distinct_weights: Vec<i32> = faces.iter().map(|f| f.weight).collect();
+        distinct_weights.sort_unstable();
+        distinct_weights.dedup();
+        if distinct_weights.len() == 1 {
+            let wght_tag = swash::Tag::from_be_bytes(*b"wght");
+            for (id, base_info) in matched_ids {
+                let range = db
+                    .with_face_data(id, |data, index| {
+                        let font_ref = swash::FontRef::from_index(data, index as usize)?;
+                        let axis = font_ref.variations().find_by_tag(wght_tag)?;
+                        Some((axis.min_value(), axis.max_value()))
+                    })
+                    .flatten();
+                if let Some((min_w, max_w)) = range
+                    && max_w > min_w
+                {
+                    for std_w in [100u16, 200, 300, 400, 500, 600, 700, 800, 900] {
+                        let fw = f32::from(std_w);
+                        if fw >= min_w && fw <= max_w {
+                            faces.push(GpuiFontFaceInfo {
+                                weight: css_weight_to_emacs(std_w),
+                                slant: base_info.slant,
+                                width: base_info.width,
+                                is_monospace: base_info.is_monospace,
+                                _pad: [0; 3],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    faces.sort_by_key(|f| (f.width != 100, f.slant, f.weight, f.width));
+    faces.dedup_by_key(|f| (f.weight, f.slant, f.width));
+    faces
 }
 
 fn find_fontdb_face(
@@ -709,7 +881,7 @@ fn write_cstr_buf(buf: &mut [c_char; 128], value: &str) {
 }
 
 pub fn map_emacs_weight(weight: i32) -> FontWeight {
-    if weight <= 0 {
+    if weight < 0 {
         FontWeight::NORMAL
     } else if weight <= 20 {
         FontWeight::THIN
@@ -911,10 +1083,27 @@ mod tests {
 
     #[test]
     fn maps_emacs_weights_to_css_numeric_weights() {
-        assert_eq!(map_emacs_weight_u16(0), 400);
+        assert_eq!(map_emacs_weight_u16(-1), 400);
+        assert_eq!(map_emacs_weight_u16(0), 100);
         assert_eq!(map_emacs_weight_u16(20), 100);
         assert_eq!(map_emacs_weight_u16(80), 400);
         assert_eq!(map_emacs_weight_u16(100), 500);
         assert_eq!(map_emacs_weight_u16(200), 700);
+        assert_eq!(map_emacs_weight(0), FontWeight::THIN);
+        assert_eq!(map_emacs_weight(-1), FontWeight::NORMAL);
+    }
+
+    #[test]
+    fn maps_css_and_fontdb_style_values_to_emacs() {
+        assert_eq!(css_weight_to_emacs(100), 0);
+        assert_eq!(css_weight_to_emacs(400), 80);
+        assert_eq!(css_weight_to_emacs(700), 200);
+        assert_eq!(css_weight_to_emacs(900), 210);
+        assert_eq!(fontdb_style_to_emacs(fontdb::Style::Normal), 100);
+        assert_eq!(fontdb_style_to_emacs(fontdb::Style::Italic), 200);
+        assert_eq!(fontdb_style_to_emacs(fontdb::Style::Oblique), 210);
+        assert_eq!(fontdb_stretch_to_emacs(fontdb::Stretch::Condensed), 75);
+        assert_eq!(fontdb_stretch_to_emacs(fontdb::Stretch::Normal), 100);
+        assert_eq!(fontdb_stretch_to_emacs(fontdb::Stretch::Expanded), 125);
     }
 }

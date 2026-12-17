@@ -19,6 +19,7 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <config.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "lisp.h"
@@ -109,65 +110,64 @@ gpuifont_family_exists (const char *requested, char *matched_buf, size_t buf_len
 }
 
 static Lisp_Object
-gpuifont_make_entity (Lisp_Object family_sym, Lisp_Object weight_val,
-		      Lisp_Object slant_val, Lisp_Object width_val,
-		      int size_px, int dpi)
+gpuifont_make_entity_numeric (Lisp_Object family_sym, int weight, int slant,
+			      int width, bool is_monospace, int size_px,
+			      int dpi)
 {
   Lisp_Object entity = font_make_entity ();
 
   ASET (entity, FONT_TYPE_INDEX, Qgpuifont);
   ASET (entity, FONT_FOUNDRY_INDEX, Qunknown);
   ASET (entity, FONT_FAMILY_INDEX,
-	SYMBOLP (family_sym) ? family_sym : Qmonospace);
+	SYMBOLP (family_sym) && !NILP (family_sym) ? family_sym : Qmonospace);
   ASET (entity, FONT_ADSTYLE_INDEX, Qnil);
   ASET (entity, FONT_REGISTRY_INDEX, Qiso10646_1);
 
-  if (FIXNUMP (weight_val))
-    ASET (entity, FONT_WEIGHT_INDEX, weight_val);
-  else
-    FONT_SET_STYLE (entity, FONT_WEIGHT_INDEX,
-		    NILP (weight_val) ? Qnormal : weight_val);
-
-  if (FIXNUMP (slant_val))
-    ASET (entity, FONT_SLANT_INDEX, slant_val);
-  else
-    FONT_SET_STYLE (entity, FONT_SLANT_INDEX,
-		    NILP (slant_val) ? Qnormal : slant_val);
-
-  if (FIXNUMP (width_val))
-    ASET (entity, FONT_WIDTH_INDEX, width_val);
-  else
-    FONT_SET_STYLE (entity, FONT_WIDTH_INDEX,
-		    NILP (width_val) ? Qnormal : width_val);
+  FONT_SET_STYLE (entity, FONT_WEIGHT_INDEX,
+		  make_fixnum (weight >= 0 ? weight : 80));
+  FONT_SET_STYLE (entity, FONT_SLANT_INDEX,
+		  make_fixnum (slant >= 0 ? slant : 100));
+  FONT_SET_STYLE (entity, FONT_WIDTH_INDEX,
+		  make_fixnum (width >= 0 ? width : 100));
 
   ASET (entity, FONT_SIZE_INDEX, make_fixnum (size_px > 0 ? size_px : 0));
   ASET (entity, FONT_DPI_INDEX, make_fixnum (dpi > 0 ? dpi : 96));
-  ASET (entity, FONT_SPACING_INDEX, make_fixnum (FONT_SPACING_MONO));
+  ASET (entity, FONT_SPACING_INDEX,
+	make_fixnum (is_monospace ? FONT_SPACING_MONO
+		     : FONT_SPACING_PROPORTIONAL));
   ASET (entity, FONT_AVGWIDTH_INDEX, make_fixnum (0));
 
   return entity;
 }
 
-static void
-gpuifont_spec_style_vals (Lisp_Object font_spec,
-			  Lisp_Object *weight_out,
-			  Lisp_Object *slant_out,
-			  Lisp_Object *width_out)
+static Lisp_Object
+gpuifont_append_family_entities (Lisp_Object result, Lisp_Object family_sym,
+				 const char *family_str, int dpi)
 {
-  Lisp_Object w = AREF (font_spec, FONT_WEIGHT_INDEX);
-  Lisp_Object s = AREF (font_spec, FONT_SLANT_INDEX);
-  Lisp_Object wd = AREF (font_spec, FONT_WIDTH_INDEX);
+  struct gpui_font_face_info faces[64];
+  size_t count = gpui_rust_font_list_faces (family_str, faces,
+					    countof (faces));
+  if (count == 0)
+    return Fcons (gpuifont_make_entity_numeric (family_sym, 80, 100, 100,
+						true, 0, dpi),
+		  result);
 
-  *weight_out = (FIXNUMP (w) || SYMBOLP (w)) && !NILP (w) ? w : Qnormal;
-  *slant_out = (FIXNUMP (s) || SYMBOLP (s)) && !NILP (s) ? s : Qnormal;
-  *width_out = (FIXNUMP (wd) || SYMBOLP (wd)) && !NILP (wd) ? wd : Qnormal;
+  for (size_t i = count; i > 0; i--)
+    {
+      const struct gpui_font_face_info *fi = &faces[i - 1];
+      result = Fcons (gpuifont_make_entity_numeric (family_sym, fi->weight,
+						    fi->slant, fi->width,
+						    fi->is_monospace != 0,
+						    0, dpi),
+		      result);
+    }
+  return result;
 }
 
 static Lisp_Object
 gpuifont_list (struct frame *f, Lisp_Object font_spec)
 {
   Lisp_Object family = AREF (font_spec, FONT_FAMILY_INDEX);
-  Lisp_Object weight_val, slant_val, width_val;
   int dpi = f && FRAME_DISPLAY_INFO (f) ? (int) FRAME_DISPLAY_INFO (f)->resy : 96;
 
   if (CONSP (assq_no_quit (QCotf, AREF (font_spec, FONT_EXTRA_INDEX))))
@@ -188,16 +188,14 @@ gpuifont_list (struct frame *f, Lisp_Object font_spec)
 	return Qnil;
     }
 
-  gpuifont_spec_style_vals (font_spec, &weight_val, &slant_val, &width_val);
-
   if (SYMBOLP (family) && !NILP (family))
     {
       const char *req = SSDATA (SYMBOL_NAME (family));
       char matched[128];
       if (!gpuifont_family_exists (req, matched, sizeof matched))
 	return Qnil;
-      return list1 (gpuifont_make_entity (intern (matched), weight_val,
-					  slant_val, width_val, 0, dpi));
+      return gpuifont_append_family_entities (Qnil, intern (matched),
+					      matched, dpi);
     }
 
   Lisp_Object result = Qnil;
@@ -206,29 +204,54 @@ gpuifont_list (struct frame *f, Lisp_Object font_spec)
     {
       char buf[128];
       if (gpui_rust_font_family_name (i - 1, buf, sizeof buf) && buf[0])
-	result = Fcons (gpuifont_make_entity (intern (buf), weight_val,
-					      slant_val, width_val, 0, dpi),
-			result);
+	result = gpuifont_append_family_entities (result, intern (buf),
+						  buf, dpi);
     }
 
-  result = Fcons (gpuifont_make_entity (Qmonospace, weight_val,
-					slant_val, width_val, 0, dpi),
-		  result);
+  result = gpuifont_append_family_entities (result, Qmonospace,
+					    "monospace", dpi);
   return result;
 }
 
 static Lisp_Object
 gpuifont_match (struct frame *f, Lisp_Object font_spec)
 {
-  Lisp_Object list = gpuifont_list (f, font_spec);
-  if (CONSP (list))
-    return XCAR (list);
+  int req_weight = FONT_WEIGHT_NUMERIC (font_spec);
+  if (req_weight < 0)
+    req_weight = 80;
+  int req_slant = FONT_SLANT_NUMERIC (font_spec);
+  if (req_slant < 0)
+    req_slant = 100;
+  int req_width = FONT_WIDTH_NUMERIC (font_spec);
+  if (req_width < 0)
+    req_width = 100;
 
-  Lisp_Object weight_val, slant_val, width_val;
   int dpi = f && FRAME_DISPLAY_INFO (f) ? (int) FRAME_DISPLAY_INFO (f)->resy : 96;
-  gpuifont_spec_style_vals (font_spec, &weight_val, &slant_val, &width_val);
-  return gpuifont_make_entity (Qmonospace, weight_val, slant_val, width_val,
-			       0, dpi);
+  Lisp_Object list = gpuifont_list (f, font_spec);
+  Lisp_Object best = Qnil;
+  int best_score = INT_MAX;
+
+  for (Lisp_Object tail = list; CONSP (tail); tail = XCDR (tail))
+    {
+      Lisp_Object ent = XCAR (tail);
+      int w = FONT_WEIGHT_NUMERIC (ent);
+      int s = FONT_SLANT_NUMERIC (ent);
+      int wd = FONT_WIDTH_NUMERIC (ent);
+      int score = ((s >= 0 ? abs (s - req_slant) : 0) * 1000
+		   + (w >= 0 ? abs (w - req_weight) : 0) * 10
+		   + (wd >= 0 ? abs (wd - req_width) : 0));
+      if (score < best_score)
+	{
+	  best_score = score;
+	  best = ent;
+	}
+    }
+
+  if (!NILP (best))
+    return best;
+
+  return gpuifont_make_entity_numeric (Qmonospace, req_weight, req_slant,
+				       req_width, true, 0, dpi);
 }
 
 static Lisp_Object

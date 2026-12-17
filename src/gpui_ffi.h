@@ -177,6 +177,15 @@ struct gpui_glyph_extents
   int32_t descent;
 };
 
+struct gpui_font_face_info
+{
+  int32_t weight;
+  int32_t slant;
+  int32_t width;
+  uint8_t is_monospace;
+  uint8_t _pad[3];
+};
+
 enum gpui_draw_op_kind
 {
   GPUI_OP_FILL_RECT = 1,
@@ -273,6 +282,9 @@ extern void gpui_rust_shutdown (void);
 extern size_t gpui_rust_font_family_count (void);
 extern bool gpui_rust_font_family_name (size_t index, char *buf,
                                         size_t buf_len);
+extern size_t gpui_rust_font_list_faces (const char *family,
+                                         struct gpui_font_face_info *out_faces,
+                                         size_t max_faces);
 extern bool gpui_rust_font_open (const char *family, int32_t weight,
                                  int32_t slant, float pixel_size,
                                  struct gpui_font_metrics *out);

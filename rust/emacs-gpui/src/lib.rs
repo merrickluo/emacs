@@ -24,7 +24,7 @@ use gpui::{
     deferred, div, fill, point, px, quad, rgb, size, transparent_black,
 };
 
-use fonts::{FontRegistry, GpuiFontMetrics, GpuiGlyphExtents};
+use fonts::{FontRegistry, GpuiFontFaceInfo, GpuiFontMetrics, GpuiGlyphExtents};
 use scene::{
     ClipRect, GPUI_OP_COPY_RECT, GPUI_OP_FILL_RECT, GPUI_OP_FRINGE, GPUI_OP_IMAGE,
     GPUI_OP_STROKE_RECT, GPUI_OP_TEXT_RUN, GPUI_OP_UNDERLINE, GlyphRunCache, GpuiDrawOp, SceneOp,
@@ -3740,6 +3740,35 @@ pub extern "C" fn gpui_rust_font_family_name(
         *buf.add(copy_len) = 0;
     }
     true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_list_faces(
+    family: *const c_char,
+    out_faces: *mut GpuiFontFaceInfo,
+    max_faces: usize,
+) -> usize {
+    if out_faces.is_null() || max_faces == 0 {
+        return 0;
+    }
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return 0;
+    };
+    let requested = cstr_to_string(family, "monospace");
+    let Ok(mut reg) = rt.fonts.lock() else {
+        return 0;
+    };
+    let faces = reg.list_faces(ts, &requested);
+    let count = faces.len().min(max_faces);
+    if count > 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(faces.as_ptr(), out_faces, count);
+        }
+    }
+    count
 }
 
 #[unsafe(no_mangle)]
