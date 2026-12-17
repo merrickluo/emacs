@@ -119,6 +119,13 @@ stdenv.mkDerivation {
   + lib.optionalString isDarwin ''
     vendor_dir="$NIX_BUILD_TOP/cargo-vendor-dir"
     if [ -d "$vendor_dir" ]; then
+      gpui_dir="$(find "$vendor_dir" -maxdepth 1 -type d -name 'gpui-[0-9]*' | head -n 1)"
+      apple_build_rs="$(find "$vendor_dir" -maxdepth 2 -path '*/gpui_platform_apple-*/build.rs' | head -n 1)"
+      if [ -n "$gpui_dir" ] && [ -n "$apple_build_rs" ]; then
+        chmod u+w "$apple_build_rs"
+        substituteInPlace "$apple_build_rs" \
+          --replace-fail 'manifest_dir.join("../gpui")' "PathBuf::from(\"$gpui_dir\")"
+      fi
       rm -f "$vendor_dir/.cargo/config.toml"
       for cfg in "$CARGO_HOME/config.toml" "$PWD/.cargo/config.toml" "$NIX_BUILD_TOP/.cargo/config.toml"; do
         if [ -e "$cfg" ]; then
