@@ -1,0 +1,94 @@
+#+TITLE: Render benchmark for graphical Emacs frontends
+
+This directory contains a manual benchmark for comparing redisplay
+performance between graphical Emacs frontends, notably the GPUI backend
+and PGTK.
+
+* Files
+
+- =render-bench.el= :: Benchmark scenarios and collectors.
+- =render-bench-run.el= :: Small entry point loaded with =emacs -l=.
+- =render-bench.sh= :: Runner that starts an isolated headless Weston
+  Wayland compositor (or uses the current display), launches fresh Emacs
+  processes, and writes one JSON file per run.
+- =render-bench-summary.py= :: Aggregates the JSON files into a text table.
+
+* Quick start
+
+On Linux, from the repository root:
+
+#+begin_src sh
+$ test/manual/render-bench/render-bench.sh \
+    --gpui "$(command -v emacs)" \
+    --pgtk /path/to/emacs-pgtk \
+    --out /tmp/render-bench-results
+#+end_src
+
+Use =--gpui-geometry= / =--pgtk-geometry= if the two frontends need
+different frame decorations to reach the same text grid.  The defaults
+(=140x55= for GPUI, =141x56= for PGTK) were calibrated on headless
+Weston at scale 1 with DejaVu Sans Mono 12.  The summary warns when the
+recorded body sizes differ.
+
+By default the runner uses an isolated headless Weston compositor
+(=--display weston=) when =weston= is available, so benchmark windows do
+not disturb the desktop.  On NixOS:
+
+#+begin_src sh
+$ WESTON=$(nix build nixpkgs#weston --no-link --print-out-paths)/bin/weston \
+  test/manual/render-bench/render-bench.sh --gpui ... --pgtk ...
+#+end_src
+
+Use =--display current= to run on the existing Wayland/X11 session (the
+benchmark windows will appear on screen).  For systems where PGTK is not
+built, =--pgtk= can be omitted; only GPUI runs.
+
+* Ghostel scenarios
+
+Pass a ghostel package directory containing =ghostel.el(c)= and
+=ghostel-module.so= to enable the real ghostel scenarios:
+
+#+begin_src sh
+$ test/manual/render-bench/render-bench.sh \
+    --gpui /path/to/emacs-gpui \
+    --pgtk /path/to/emacs-pgtk \
+    --ghostel-gpui ~/.config/emacs/.local/straight/build-32.0.50/ghostel \
+    --ghostel-pgtk ~/.config/emacs/.local/straight/build-31.1/ghostel
+#+end_src
+
+The ghostel directory must match the Emacs version/ABI of the binary.
+Without these options, ghostel scenarios are skipped.
+
+* Scenarios
+
+- =scroll-big= :: Page through a 50k-line terminal-like buffer.
+- =stream-full= :: Replace all visible rows each frame (full-screen TUI).
+- =stream-scroll= :: Append one terminal row per frame at the bottom.
+- =layout-split= :: Alternate splitting and unsplitting the window.
+- =layout-resize= :: Alternate growing/shrinking a two-window layout.
+- =layout-sidebar= :: Open and close a side window.
+- =load-big= :: Open a 100k-line buffer at end, start, and end again.
+- =ghostel-scroll= :: Scroll a real ghostel buffer with ANSI faces.
+- =ghostel-stream= :: Write VT output, run ~ghostel--redraw~, redisplay.
+- =ghostel-layout-split= / =ghostel-layout-resize= :: Layout shifts on a
+  real ghostel buffer.
+- =ghostel-load= :: Reopen a real ghostel buffer with 5000 rows.
+- =unicode-mixed=, =unicode-cjk=, =unicode-emoji=, =unicode-nerd= ::
+  Full-screen updates with fallback fonts, CJK, emoji, or Nerd Font /
+  box-drawing characters (included by =--scenarios all= or by name).
+
+* Notes
+
+- Use a release-optimized binary.  The source-tree =./src/emacs= built
+  with =CFLAGS=-O0 -g3 --enable-checking=all= is roughly 3x slower in
+  redisplay than an optimized Nix build.
+- GPUI's =gpui-frame-stats= provides paint-callback time and frame
+  counts.  =paint_latency_us= is the wall time from the start of the
+  scripted redisplay until the frame is painted; it includes queueing and
+  display pacing.  PGTK has no equivalent frame counter, so its table
+  columns are blank.
+- =CPU G/P= is process CPU (user + system, all threads) per iteration
+  from Linux ~/proc/self/stat~; it is blank on platforms without that
+  file.
+- The runner is Linux/Wayland-oriented.  On macOS use =--display current=
+  and omit =--pgtk=; font names may differ.
