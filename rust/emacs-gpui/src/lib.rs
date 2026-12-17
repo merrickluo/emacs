@@ -3967,6 +3967,96 @@ pub extern "C" fn gpui_rust_font_has_char(font_handle: u32, codepoint: u32) -> b
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_family_has_char(family: *const c_char, codepoint: u32) -> i32 {
+    if family.is_null() {
+        return 0;
+    }
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return 0;
+    };
+    let requested = cstr_to_string(family, "");
+    if requested.is_empty() {
+        return 0;
+    }
+    let found = rt
+        .fonts
+        .lock()
+        .map(|mut reg| reg.family_has_char(ts, &requested, codepoint))
+        .unwrap_or(false);
+    i32::from(found)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_font_match_families(
+    family: *const c_char,
+    lang: *const c_char,
+    required_chars: *const u32,
+    required_count: usize,
+    any_char: i32,
+    out_buf: *mut c_char,
+    out_len: usize,
+) -> usize {
+    if out_buf.is_null() || out_len == 0 {
+        return 0;
+    }
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    let Some(ts) = rt.text_system.get() else {
+        return 0;
+    };
+    let fam_str = cstr_to_string(family, "");
+    let lang_str = cstr_to_string(lang, "");
+    let family_opt = if fam_str.is_empty() {
+        None
+    } else {
+        Some(fam_str.as_str())
+    };
+    let lang_opt = if lang_str.is_empty() {
+        None
+    } else {
+        Some(lang_str.as_str())
+    };
+    let req_slice = if required_count > 0 && !required_chars.is_null() {
+        unsafe { std::slice::from_raw_parts(required_chars, required_count) }
+    } else {
+        &[]
+    };
+
+    let Ok(mut reg) = rt.fonts.lock() else {
+        return 0;
+    };
+    let matched = reg.match_families(ts, family_opt, lang_opt, req_slice, any_char != 0);
+
+    let mut written = 0usize;
+    let mut count = 0usize;
+    for name in matched {
+        let bytes = name.as_bytes();
+        if bytes.contains(&0) {
+            continue;
+        }
+        let needed = bytes.len() + 1;
+        if written + needed > out_len {
+            break;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().cast::<c_char>(),
+                out_buf.add(written),
+                bytes.len(),
+            );
+            *out_buf.add(written + bytes.len()) = 0;
+        }
+        written += needed;
+        count += 1;
+    }
+    count
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gpui_rust_font_text_extents(
     font_handle: u32,
     codepoints: *const u32,

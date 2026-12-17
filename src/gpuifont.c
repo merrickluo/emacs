@@ -22,6 +22,8 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
 #include <stdlib.h>
 #include <string.h>
 
+#include <c-strcase.h>
+
 #include "lisp.h"
 #include "dispextern.h"
 #include "frame.h"
@@ -164,6 +166,140 @@ gpuifont_append_family_entities (Lisp_Object result, Lisp_Object family_sym,
   return result;
 }
 
+struct gpui_registry_entry
+{
+  const char *name;
+  uint32_t chars[4];
+  const char *lang;
+};
+
+static const struct gpui_registry_entry gpui_registry_table[] =
+  {
+    { "gb2312.1980", { 0x4E13, 0x5B57, 0 }, "zh-cn" },
+    { "gb18030", { 0x4E13, 0x5B57, 0 }, "zh-cn" },
+    { "gbk", { 0x4E06, 0x5B57, 0 }, "zh-cn" },
+    { "big5", { 0x9C21, 0x5B57, 0 }, "zh-tw" },
+    { "cns11643", { 0x5B57, 0 }, "zh-tw" },
+    { "jisx0208", { 0x4E55, 0x304B, 0 }, "ja" },
+    { "jisx0201", { 0xFF71, 0 }, "ja" },
+    { "jisx0212", { 0x4E44, 0 }, "ja" },
+    { "jisx0213", { 0xFA10, 0 }, "ja" },
+    { "ksc5601", { 0xAC00, 0 }, "ko" },
+    { "ksx1001", { 0xAC00, 0 }, "ko" },
+    { NULL, { 0 }, NULL }
+  };
+
+static bool
+gpui_registry_prefix (const char *reg, const char *prefix)
+{
+  return c_strncasecmp (reg, prefix, strlen (prefix)) == 0;
+}
+
+static bool
+gpuifont_registry_supported (Lisp_Object registry, const char **lang,
+			     uint32_t *chars, size_t *chars_count,
+			     size_t max_chars)
+{
+  *chars_count = 0;
+  if (NILP (registry) || !SYMBOLP (registry))
+    return true;
+  if (EQ (registry, Qiso10646_1) || EQ (registry, Qunicode_bmp)
+      || EQ (registry, Qascii_0))
+    return true;
+
+  const char *reg = SSDATA (SYMBOL_NAME (registry));
+  if (gpui_registry_prefix (reg, "iso10646")
+      || gpui_registry_prefix (reg, "unicode")
+      || gpui_registry_prefix (reg, "ascii")
+      || gpui_registry_prefix (reg, "iso8859-"))
+    return true;
+
+  for (size_t i = 0; gpui_registry_table[i].name; i++)
+    if (gpui_registry_prefix (reg, gpui_registry_table[i].name))
+      {
+	const struct gpui_registry_entry *entry = &gpui_registry_table[i];
+	*lang = entry->lang;
+	for (size_t j = 0; j < 4 && entry->chars[j]; j++)
+	  if (*chars_count < max_chars)
+	    chars[(*chars_count)++] = entry->chars[j];
+	return true;
+      }
+  return false;
+}
+
+static bool
+gpuifont_spec_lang (Lisp_Object font_spec, char *buf, size_t buf_len)
+{
+  Lisp_Object extra = AREF (font_spec, FONT_EXTRA_INDEX);
+  Lisp_Object val = assq_no_quit (QClang, extra);
+  if (!CONSP (val))
+    return false;
+  val = XCDR (val);
+  if (CONSP (val))
+    val = XCAR (val);
+  if (!SYMBOLP (val) || NILP (val))
+    return false;
+  Lisp_Object name = SYMBOL_NAME (val);
+  ptrdiff_t len = SBYTES (name);
+  if (len <= 0 || (size_t) len >= buf_len)
+    return false;
+  memcpy (buf, SSDATA (name), len);
+  buf[len] = '\0';
+  return true;
+}
+
+static bool
+gpuifont_spec_script_chars (Lisp_Object font_spec, uint32_t *chars,
+			     size_t *chars_count, size_t max_chars,
+			     int *any_char)
+{
+  Lisp_Object extra = AREF (font_spec, FONT_EXTRA_INDEX);
+  Lisp_Object val = assq_no_quit (QCscript, extra);
+  if (!CONSP (val))
+    return false;
+  val = XCDR (val);
+  if (!SYMBOLP (val) || NILP (val))
+    return false;
+  Lisp_Object chars_val = assq_no_quit (val, Vscript_representative_chars);
+  if (!CONSP (chars_val))
+    return false;
+  chars_val = XCDR (chars_val);
+  if (CONSP (chars_val))
+    {
+      for (; CONSP (chars_val); chars_val = XCDR (chars_val))
+	if (CHARACTERP (XCAR (chars_val)) && *chars_count < max_chars)
+	  chars[(*chars_count)++] = XFIXNAT (XCAR (chars_val));
+      *any_char = 0;
+    }
+  else if (VECTORP (chars_val))
+    {
+      for (ptrdiff_t i = 0; i < ASIZE (chars_val) && *chars_count < max_chars; i++)
+	if (CHARACTERP (AREF (chars_val, i)))
+	  chars[(*chars_count)++] = XFIXNAT (AREF (chars_val, i));
+      *any_char = 1;
+    }
+  return *chars_count > 0;
+}
+
+static bool
+gpuifont_family_has_required (const char *family, const uint32_t *chars,
+			       size_t chars_count, int any_char)
+{
+  if (chars_count == 0)
+    return true;
+  if (any_char)
+    {
+      for (size_t i = 0; i < chars_count; i++)
+	if (gpui_rust_font_family_has_char (family, chars[i]))
+	  return true;
+      return false;
+    }
+  for (size_t i = 0; i < chars_count; i++)
+    if (!gpui_rust_font_family_has_char (family, chars[i]))
+      return false;
+  return true;
+}
+
 static Lisp_Object
 gpuifont_list (struct frame *f, Lisp_Object font_spec)
 {
@@ -173,19 +309,48 @@ gpuifont_list (struct frame *f, Lisp_Object font_spec)
   if (CONSP (assq_no_quit (QCotf, AREF (font_spec, FONT_EXTRA_INDEX))))
     return Qnil;
 
-  /* Check registry: only handle Unicode / wildcards cleanly.  */
+  const char *registry_lang = NULL;
+  char lang_buf[32];
+  bool has_lang = false;
+  uint32_t required[64];
+  size_t required_count = 0;
+  int any_char = 0;
+
   Lisp_Object registry = AREF (font_spec, FONT_REGISTRY_INDEX);
-  if (SYMBOLP (registry) && !NILP (registry)
-      && !EQ (registry, Qiso10646_1)
-      && !EQ (registry, Qunicode_bmp)
-      && !EQ (registry, intern_c_string ("unicode-sip")))
+  if (!gpuifont_registry_supported (registry, &registry_lang, required,
+				    &required_count, countof (required)))
+    return Qnil;
+
+  const char *lang = registry_lang;
+  if (lang)
     {
-      const char *reg_s = SSDATA (SYMBOL_NAME (registry));
-      if (strncmp (reg_s, "iso10646", 8) != 0
-	  && strncmp (reg_s, "unicode", 7) != 0
-	  && strncmp (reg_s, "ascii", 5) != 0
-	  && strncmp (reg_s, "iso8859-1", 9) != 0)
-	return Qnil;
+      size_t n = strnlen (lang, sizeof lang_buf - 1);
+      memcpy (lang_buf, lang, n);
+      lang_buf[n] = '\0';
+      lang = lang_buf;
+      has_lang = true;
+    }
+  else if (gpuifont_spec_lang (font_spec, lang_buf, sizeof lang_buf))
+    {
+      lang = lang_buf;
+      has_lang = true;
+    }
+
+  if (required_count == 0)
+    gpuifont_spec_script_chars (font_spec, required, &required_count,
+				countof (required), &any_char);
+
+  if (required_count == 0 && has_lang)
+    {
+      if (c_strncasecmp (lang, "zh", 2) == 0)
+	required[required_count++] = 0x5B57;
+      else if (c_strncasecmp (lang, "ja", 2) == 0)
+	{
+	  required[required_count++] = 0x304B;
+	  required[required_count++] = 0x4E55;
+	}
+      else if (c_strncasecmp (lang, "ko", 2) == 0)
+	required[required_count++] = 0xAC00;
     }
 
   if (SYMBOLP (family) && !NILP (family))
@@ -194,8 +359,40 @@ gpuifont_list (struct frame *f, Lisp_Object font_spec)
       char matched[128];
       if (!gpuifont_family_exists (req, matched, sizeof matched))
 	return Qnil;
+      if (!gpuifont_family_has_required (matched, required, required_count,
+					 any_char))
+	return Qnil;
       return gpuifont_append_family_entities (Qnil, intern (matched),
 					      matched, dpi);
+    }
+
+  if (has_lang || required_count > 0)
+    {
+      size_t buf_size = 65536;
+      char *buf = xmalloc (buf_size);
+      size_t n = gpui_rust_font_match_families (NULL, has_lang ? lang : "",
+						 required, required_count,
+						 any_char, buf, buf_size);
+      char **names = xmalloc ((n ? n : 1) * sizeof *names);
+      size_t parsed = 0;
+      char *p = buf;
+      char *end = buf + buf_size;
+      while (parsed < n && p < end && *p)
+	{
+	  size_t len = strlen (p);
+	  names[parsed++] = p;
+	  p += len + 1;
+	}
+      Lisp_Object result = Qnil;
+      for (size_t i = parsed; i > 0; i--)
+	{
+	  const char *name = names[i - 1];
+	  result = gpuifont_append_family_entities (result, intern (name),
+						    name, dpi);
+	}
+      xfree (names);
+      xfree (buf);
+      return result;
     }
 
   Lisp_Object result = Qnil;
@@ -371,10 +568,20 @@ gpuifont_close (struct font *font)
 static int
 gpuifont_has_char (Lisp_Object font, int c)
 {
+  if (c < 0)
+    return 0;
+  if (FONT_ENTITY_P (font))
+    {
+      Lisp_Object family = AREF (font, FONT_FAMILY_INDEX);
+      if (!SYMBOLP (family) || NILP (family))
+	return 0;
+      return gpui_rust_font_family_has_char (SSDATA (SYMBOL_NAME (family)),
+					     (uint32_t) c) ? 1 : 0;
+    }
   if (!FONT_OBJECT_P (font))
-    return -1;
+    return 0;
   uint32_t handle = gpuifont_get_handle (XFONT_OBJECT (font));
-  if (handle == 0 || c < 0)
+  if (handle == 0)
     return 0;
   return gpui_rust_font_has_char (handle, (uint32_t) c) ? 1 : 0;
 }

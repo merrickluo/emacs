@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::raw::c_char;
 use std::sync::Arc;
 
@@ -112,6 +112,11 @@ pub struct FontRegistry {
     families_loaded: bool,
     fontdb: Option<fontdb::Database>,
     faces_cache: HashMap<String, Vec<GpuiFontFaceInfo>>,
+    family_char_cache: HashMap<(String, u32), bool>,
+    #[cfg(target_os = "linux")]
+    fc_charsets: HashMap<String, Option<linux_fontconfig::CachedFcCharSet>>,
+    #[cfg(target_os = "macos")]
+    ct_charsets: HashMap<String, Option<macos_coretext::CachedCfCharSet>>,
 }
 
 impl Default for FontRegistry {
@@ -129,6 +134,11 @@ impl FontRegistry {
             families_loaded: false,
             fontdb: None,
             faces_cache: HashMap::new(),
+            family_char_cache: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            fc_charsets: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            ct_charsets: HashMap::new(),
         }
     }
 
@@ -165,7 +175,7 @@ impl FontRegistry {
     ) -> &[GpuiFontFaceInfo] {
         let resolved = {
             let names = self.ensure_families(text_system);
-            resolve_family_name(names, requested_family)
+            resolve_family_name_system(names, requested_family)
         };
         let key = resolved.to_ascii_lowercase();
         if !self.faces_cache.contains_key(&key) {
@@ -224,7 +234,7 @@ impl FontRegistry {
         let size_px = if pixel_size > 1.0 { pixel_size } else { 14.0 };
         let resolved = {
             let names = self.ensure_families(text_system);
-            resolve_family_name(names, requested_family)
+            resolve_family_name_system(names, requested_family)
         };
 
         if let Some((bytes, face_index, db_mono)) =
@@ -446,6 +456,144 @@ impl FontRegistry {
 
     pub fn has_char(&mut self, text_system: &Arc<TextSystem>, handle: u32, codepoint: u32) -> bool {
         self.lookup_char_metric(text_system, handle, codepoint).is_some()
+    }
+
+    pub fn family_has_char(
+        &mut self,
+        text_system: &Arc<TextSystem>,
+        requested_family: &str,
+        codepoint: u32,
+    ) -> bool {
+        let resolved = {
+            let names = self.ensure_families(text_system);
+            resolve_family_name_system(names, requested_family)
+        };
+        self.family_has_char_resolved(&resolved, codepoint)
+    }
+
+    fn family_has_char_resolved(&mut self, resolved: &str, codepoint: u32) -> bool {
+        if char::from_u32(codepoint).is_none() {
+            return false;
+        }
+        let key_family = resolved.to_ascii_lowercase();
+        let cache_key = (key_family.clone(), codepoint);
+        if let Some(&cached) = self.family_char_cache.get(&cache_key) {
+            return cached;
+        }
+
+        let mut os_hit: Option<bool> = None;
+
+        #[cfg(target_os = "linux")]
+        {
+            if !self.fc_charsets.contains_key(&key_family) {
+                let cs = linux_fontconfig::family_charset(resolved);
+                self.fc_charsets.insert(key_family.clone(), cs);
+            }
+            if let Some(Some(cs)) = self.fc_charsets.get(&key_family) {
+                os_hit = Some(cs.has_char(codepoint));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if !self.ct_charsets.contains_key(&key_family) {
+                let cs = macos_coretext::family_charset(resolved);
+                self.ct_charsets.insert(key_family.clone(), cs);
+            }
+            if let Some(Some(cs)) = self.ct_charsets.get(&key_family) {
+                os_hit = Some(cs.has_char(codepoint));
+            }
+        }
+
+        let found = os_hit.unwrap_or_else(|| {
+            let db = self.ensure_fontdb();
+            fontdb_family_has_char(db, resolved, codepoint)
+        });
+        self.family_char_cache.insert(cache_key, found);
+        found
+    }
+
+    fn family_satisfies_chars(
+        &mut self,
+        resolved: &str,
+        required_chars: &[u32],
+        any_char: bool,
+    ) -> bool {
+        if required_chars.is_empty() {
+            return true;
+        }
+        if any_char {
+            required_chars
+                .iter()
+                .any(|&cp| self.family_has_char_resolved(resolved, cp))
+        } else {
+            required_chars
+                .iter()
+                .all(|&cp| self.family_has_char_resolved(resolved, cp))
+        }
+    }
+
+    pub fn match_families(
+        &mut self,
+        text_system: &Arc<TextSystem>,
+        family: Option<&str>,
+        lang: Option<&str>,
+        required_chars: &[u32],
+        any_char: bool,
+    ) -> Vec<String> {
+        let all_names = self.ensure_families(text_system).to_vec();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        let try_push = |reg: &mut FontRegistry,
+                        seen: &mut HashSet<String>,
+                        out: &mut Vec<String>,
+                        cand: &str| {
+            let Some(canon) = canonicalize_family_name(&all_names, cand) else {
+                return;
+            };
+            let lower = canon.to_ascii_lowercase();
+            if seen.contains(&lower) {
+                return;
+            }
+            if reg.family_satisfies_chars(&canon, required_chars, any_char) {
+                seen.insert(lower);
+                out.push(canon);
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            for cand in linux_fontconfig::match_families(family, lang, required_chars, any_char) {
+                try_push(self, &mut seen, &mut out, &cand);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(fam) = family {
+                try_push(self, &mut seen, &mut out, fam);
+            } else {
+                for cand in macos_coretext::cascade_families(lang) {
+                    try_push(self, &mut seen, &mut out, &cand);
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        if let Some(fam) = family {
+            try_push(self, &mut seen, &mut out, fam);
+        }
+
+        if let Some(fam) = family {
+            try_push(self, &mut seen, &mut out, fam);
+        } else {
+            for name in &all_names {
+                try_push(self, &mut seen, &mut out, name);
+            }
+        }
+
+        out
     }
 
     pub fn text_extents(
@@ -871,6 +1019,772 @@ pub fn force_width_for_text(is_monospace: bool, space_width: i32, text: &str) ->
     }
 }
 
+fn fontdb_family_has_char(db: &fontdb::Database, family: &str, codepoint: u32) -> bool {
+    let Some(ch) = char::from_u32(codepoint) else {
+        return false;
+    };
+    for face in db.faces() {
+        if face
+            .families
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(family))
+        {
+            let has = db
+                .with_face_data(face.id, |data, index| {
+                    swash::FontRef::from_index(data, index as usize)
+                        .map(|fr| fr.charmap().map(ch) != 0)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if has {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(dead_code)]
+fn normalize_apple_lang_tag(lang: &str) -> &str {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh-sg" | "zh_sg" => "zh-Hans",
+        "zh-tw" | "zh_tw" | "zh-hk" | "zh_hk" | "zh-hant" | "zh-mo" | "zh_mo" => "zh-Hant",
+        "ja" | "jp" | "ja-jp" | "ja_jp" => "ja",
+        "ko" | "kr" | "ko-kr" | "ko_kr" => "ko",
+        other if other.starts_with("zh-hans") => "zh-Hans",
+        other if other.starts_with("zh-hant") => "zh-Hant",
+        other if other.starts_with("zh") => "zh-Hans",
+        other if other.starts_with("ja") => "ja",
+        other if other.starts_with("ko") => "ko",
+        _ => lang.trim(),
+    }
+}
+
+pub fn canonicalize_family_name(all_names: &[String], candidate: &str) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = all_names.iter().find(|n| n.as_str() == trimmed) {
+        return Some(exact.clone());
+    }
+    if let Some(ci) = all_names.iter().find(|n| n.eq_ignore_ascii_case(trimmed)) {
+        return Some(ci.clone());
+    }
+    let stripped = trimmed.trim_start_matches('.');
+    all_names
+        .iter()
+        .find(|n| n.trim_start_matches('.').eq_ignore_ascii_case(stripped))
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+mod linux_fontconfig {
+    use std::collections::HashSet;
+    use std::ffi::{CStr, CString, c_char, c_int};
+    use std::ptr;
+
+    #[repr(C)]
+    struct FcConfig {
+        _unused: [u8; 0],
+    }
+    #[repr(C)]
+    struct FcPattern {
+        _unused: [u8; 0],
+    }
+    #[repr(C)]
+    struct FcObjectSet {
+        _unused: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct FcCharSet {
+        _unused: [u8; 0],
+    }
+    #[repr(C)]
+    struct FcLangSet {
+        _unused: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct FcFontSet {
+        nfont: c_int,
+        sfont: c_int,
+        fonts: *mut *mut FcPattern,
+    }
+
+    const FC_TRUE: c_int = 1;
+    const FC_FALSE: c_int = 0;
+    const FC_MATCH_PATTERN: c_int = 0;
+    const FC_RESULT_MATCH: c_int = 0;
+
+    const FC_FAMILY: &[u8] = b"family\0";
+    const FC_LANG: &[u8] = b"lang\0";
+    const FC_CHARSET: &[u8] = b"charset\0";
+    const FC_SCALABLE: &[u8] = b"scalable\0";
+
+    #[link(name = "fontconfig")]
+    unsafe extern "C" {
+        fn FcInit() -> c_int;
+        fn FcConfigGetCurrent() -> *mut FcConfig;
+        fn FcPatternCreate() -> *mut FcPattern;
+        fn FcPatternDestroy(p: *mut FcPattern);
+        fn FcPatternAddString(p: *mut FcPattern, object: *const c_char, s: *const u8) -> c_int;
+        fn FcPatternAddBool(p: *mut FcPattern, object: *const c_char, b: c_int) -> c_int;
+        fn FcPatternAddLangSet(
+            p: *mut FcPattern,
+            object: *const c_char,
+            ls: *const FcLangSet,
+        ) -> c_int;
+        fn FcPatternAddCharSet(
+            p: *mut FcPattern,
+            object: *const c_char,
+            c: *const FcCharSet,
+        ) -> c_int;
+        fn FcPatternGetString(
+            p: *const FcPattern,
+            object: *const c_char,
+            n: c_int,
+            s: *mut *mut u8,
+        ) -> c_int;
+        fn FcPatternGetCharSet(
+            p: *const FcPattern,
+            object: *const c_char,
+            n: c_int,
+            c: *mut *mut FcCharSet,
+        ) -> c_int;
+        fn FcLangSetCreate() -> *mut FcLangSet;
+        fn FcLangSetDestroy(ls: *mut FcLangSet);
+        fn FcLangSetAdd(ls: *mut FcLangSet, lang: *const u8) -> c_int;
+        fn FcCharSetCreate() -> *mut FcCharSet;
+        fn FcCharSetDestroy(fcs: *mut FcCharSet);
+        fn FcCharSetAddChar(fcs: *mut FcCharSet, ucs4: u32) -> c_int;
+        fn FcCharSetHasChar(fcs: *const FcCharSet, ucs4: u32) -> c_int;
+        fn FcCharSetUnion(a: *const FcCharSet, b: *const FcCharSet) -> *mut FcCharSet;
+        fn FcObjectSetCreate() -> *mut FcObjectSet;
+        fn FcObjectSetAdd(os: *mut FcObjectSet, object: *const c_char) -> c_int;
+        fn FcObjectSetDestroy(os: *mut FcObjectSet);
+        fn FcConfigSubstitute(config: *mut FcConfig, p: *mut FcPattern, kind: c_int) -> c_int;
+        fn FcDefaultSubstitute(pattern: *mut FcPattern);
+        fn FcFontMatch(
+            config: *mut FcConfig,
+            p: *mut FcPattern,
+            result: *mut c_int,
+        ) -> *mut FcPattern;
+        fn FcFontSort(
+            config: *mut FcConfig,
+            p: *mut FcPattern,
+            trim: c_int,
+            csp: *mut *mut FcCharSet,
+            result: *mut c_int,
+        ) -> *mut FcFontSet;
+        fn FcFontList(
+            config: *mut FcConfig,
+            p: *mut FcPattern,
+            os: *mut FcObjectSet,
+        ) -> *mut FcFontSet;
+        fn FcFontSetDestroy(s: *mut FcFontSet);
+    }
+
+    pub struct CachedFcCharSet(*mut FcCharSet);
+
+    unsafe impl Send for CachedFcCharSet {}
+
+    impl Drop for CachedFcCharSet {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { FcCharSetDestroy(self.0) };
+            }
+        }
+    }
+
+    impl CachedFcCharSet {
+        pub fn has_char(&self, codepoint: u32) -> bool {
+            !self.0.is_null() && unsafe { FcCharSetHasChar(self.0, codepoint) == FC_TRUE }
+        }
+    }
+
+    fn current_config() -> *mut FcConfig {
+        unsafe {
+            let cfg = FcConfigGetCurrent();
+            if !cfg.is_null() {
+                return cfg;
+            }
+            FcInit();
+            FcConfigGetCurrent()
+        }
+    }
+
+    unsafe fn pattern_get_string(pat: *const FcPattern, key: &[u8], idx: c_int) -> Option<String> {
+        let mut s: *mut u8 = ptr::null_mut();
+        let rc = unsafe { FcPatternGetString(pat, key.as_ptr().cast(), idx, &mut s) };
+        if rc == FC_RESULT_MATCH && !s.is_null() {
+            let cstr = unsafe { CStr::from_ptr(s.cast()) };
+            cstr.to_str().ok().map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    pub fn family_charset(family: &str) -> Option<CachedFcCharSet> {
+        let c_family = CString::new(family).ok()?;
+        let cfg = current_config();
+        if cfg.is_null() {
+            return None;
+        }
+        unsafe {
+            let pat = FcPatternCreate();
+            if pat.is_null() {
+                return None;
+            }
+            FcPatternAddString(pat, FC_FAMILY.as_ptr().cast(), c_family.as_ptr().cast());
+            let os = FcObjectSetCreate();
+            if os.is_null() {
+                FcPatternDestroy(pat);
+                return None;
+            }
+            FcObjectSetAdd(os, FC_CHARSET.as_ptr().cast());
+            let fs = FcFontList(cfg, pat, os);
+            FcObjectSetDestroy(os);
+            FcPatternDestroy(pat);
+
+            if fs.is_null() {
+                return None;
+            }
+            let nfont = (*fs).nfont.max(0) as usize;
+            let mut acc: *mut FcCharSet = ptr::null_mut();
+            if nfont > 0 && !(*fs).fonts.is_null() {
+                let fonts = std::slice::from_raw_parts((*fs).fonts, nfont);
+                for &fp in fonts {
+                    if fp.is_null() {
+                        continue;
+                    }
+                    let mut cs: *mut FcCharSet = ptr::null_mut();
+                    if FcPatternGetCharSet(fp, FC_CHARSET.as_ptr().cast(), 0, &mut cs)
+                        == FC_RESULT_MATCH
+                        && !cs.is_null()
+                    {
+                        if acc.is_null() {
+                            let empty = FcCharSetCreate();
+                            if !empty.is_null() {
+                                acc = FcCharSetUnion(empty, cs);
+                                FcCharSetDestroy(empty);
+                            }
+                        } else {
+                            let merged = FcCharSetUnion(acc, cs);
+                            FcCharSetDestroy(acc);
+                            acc = merged;
+                        }
+                    }
+                }
+            }
+            FcFontSetDestroy(fs);
+            if acc.is_null() {
+                None
+            } else {
+                Some(CachedFcCharSet(acc))
+            }
+        }
+    }
+
+    pub fn resolve_generic_alias(alias: &str) -> Option<String> {
+        let c_alias = CString::new(alias).ok()?;
+        let cfg = current_config();
+        if cfg.is_null() {
+            return None;
+        }
+        unsafe {
+            let pat = FcPatternCreate();
+            if pat.is_null() {
+                return None;
+            }
+            FcPatternAddString(pat, FC_FAMILY.as_ptr().cast(), c_alias.as_ptr().cast());
+            FcPatternAddBool(pat, FC_SCALABLE.as_ptr().cast(), FC_TRUE);
+            FcConfigSubstitute(cfg, pat, FC_MATCH_PATTERN);
+
+            // Only trust fontconfig alias resolution if fontconfig actually
+            // rewrote or augmented the generic family name via an <alias> rule;
+            // minimal sandbox configs without aliases match an arbitrary font.
+            let first = pattern_get_string(pat, FC_FAMILY, 0);
+            let second = pattern_get_string(pat, FC_FAMILY, 1);
+            let has_alias = first
+                .as_deref()
+                .is_some_and(|f| !f.eq_ignore_ascii_case(alias))
+                || second.is_some();
+            if !has_alias {
+                FcPatternDestroy(pat);
+                return None;
+            }
+
+            FcDefaultSubstitute(pat);
+            let mut result: c_int = 0;
+            let matched = FcFontMatch(cfg, pat, &mut result);
+            FcPatternDestroy(pat);
+            if matched.is_null() {
+                return None;
+            }
+            let out = pattern_get_string(matched, FC_FAMILY, 0);
+            FcPatternDestroy(matched);
+            out
+        }
+    }
+
+    pub fn match_families(
+        family: Option<&str>,
+        lang: Option<&str>,
+        required_chars: &[u32],
+        any_char: bool,
+    ) -> Vec<String> {
+        let cfg = current_config();
+        if cfg.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let pat = FcPatternCreate();
+            if pat.is_null() {
+                return Vec::new();
+            }
+
+            if let Some(fam) = family
+                && let Ok(c_fam) = CString::new(fam)
+            {
+                FcPatternAddString(pat, FC_FAMILY.as_ptr().cast(), c_fam.as_ptr().cast());
+            }
+
+            let mut ls: *mut FcLangSet = ptr::null_mut();
+            if let Some(lang_str) = lang
+                && let Ok(c_lang) = CString::new(lang_str)
+            {
+                ls = FcLangSetCreate();
+                if !ls.is_null() && FcLangSetAdd(ls, c_lang.as_ptr().cast()) == FC_TRUE {
+                    FcPatternAddLangSet(pat, FC_LANG.as_ptr().cast(), ls);
+                }
+            }
+
+            let mut req_cs: *mut FcCharSet = ptr::null_mut();
+            if !any_char && !required_chars.is_empty() {
+                req_cs = FcCharSetCreate();
+                if !req_cs.is_null() {
+                    for &cp in required_chars {
+                        if char::from_u32(cp).is_some() {
+                            FcCharSetAddChar(req_cs, cp);
+                        }
+                    }
+                    FcPatternAddCharSet(pat, FC_CHARSET.as_ptr().cast(), req_cs);
+                }
+            }
+
+            FcPatternAddBool(pat, FC_SCALABLE.as_ptr().cast(), FC_TRUE);
+            FcConfigSubstitute(cfg, pat, FC_MATCH_PATTERN);
+            FcDefaultSubstitute(pat);
+
+            let mut result: c_int = 0;
+            // trim=FcFalse keeps Pan-CJK OTC variants (SC/TC/HK/KR/JP) after the top match.
+            let fs = FcFontSort(cfg, pat, FC_FALSE, ptr::null_mut(), &mut result);
+
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            if !fs.is_null() {
+                let nfont = (*fs).nfont.max(0) as usize;
+                if nfont > 0 && !(*fs).fonts.is_null() {
+                    let fonts = std::slice::from_raw_parts((*fs).fonts, nfont);
+                    for &fp in fonts {
+                        if fp.is_null() {
+                            continue;
+                        }
+                        if !required_chars.is_empty() {
+                            let mut fcs: *mut FcCharSet = ptr::null_mut();
+                            if FcPatternGetCharSet(fp, FC_CHARSET.as_ptr().cast(), 0, &mut fcs)
+                                != FC_RESULT_MATCH
+                                || fcs.is_null()
+                            {
+                                continue;
+                            }
+                            let ok = if any_char {
+                                required_chars
+                                    .iter()
+                                    .any(|&cp| FcCharSetHasChar(fcs, cp) == FC_TRUE)
+                            } else {
+                                required_chars
+                                    .iter()
+                                    .all(|&cp| FcCharSetHasChar(fcs, cp) == FC_TRUE)
+                            };
+                            if !ok {
+                                continue;
+                            }
+                        }
+                        if let Some(fam) = pattern_get_string(fp, FC_FAMILY, 0) {
+                            let lower = fam.to_ascii_lowercase();
+                            if seen.insert(lower) {
+                                out.push(fam);
+                            }
+                        }
+                    }
+                }
+                FcFontSetDestroy(fs);
+            }
+
+            if !req_cs.is_null() {
+                FcCharSetDestroy(req_cs);
+            }
+            if !ls.is_null() {
+                FcLangSetDestroy(ls);
+            }
+            FcPatternDestroy(pat);
+            out
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_coretext {
+    use super::normalize_apple_lang_tag;
+    use std::collections::HashSet;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::ptr;
+
+    type CFIndex = isize;
+    type CFStringEncoding = u32;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFCharacterSetRef = *const c_void;
+    type CTFontDescriptorRef = *const c_void;
+    type CTFontRef = *const c_void;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_CT_FONT_UI_FONT_USER_FIXED_PITCH: u32 = 1;
+    const K_CT_FONT_UI_FONT_SYSTEM: u32 = 2;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: CFStringEncoding,
+        ) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
+        fn CFArrayCreate(
+            allocator: CFTypeRef,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
+        fn CFDictionaryCreate(
+            allocator: CFTypeRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFLocaleCopyPreferredLanguages() -> CFArrayRef;
+        fn CFCharacterSetIsLongCharacterMember(the_set: CFCharacterSetRef, the_char: u32) -> u8;
+    }
+
+    #[link(name = "CoreText", kind = "framework")]
+    unsafe extern "C" {
+        static kCTFontFamilyNameAttribute: CFStringRef;
+
+        fn CTFontDescriptorCreateWithAttributes(attributes: CFDictionaryRef) -> CTFontDescriptorRef;
+        fn CTFontDescriptorCopyAttribute(
+            descriptor: CTFontDescriptorRef,
+            attribute: CFStringRef,
+        ) -> CFTypeRef;
+        fn CTFontCreateWithFontDescriptor(
+            descriptor: CTFontDescriptorRef,
+            size: f64,
+            matrix: *const c_void,
+        ) -> CTFontRef;
+        fn CTFontCopyCharacterSet(font: CTFontRef) -> CFCharacterSetRef;
+        fn CTFontCopyFamilyName(font: CTFontRef) -> CFStringRef;
+        fn CTFontCreateUIFontForLanguage(
+            ui_type: u32,
+            size: f64,
+            language: CFStringRef,
+        ) -> CTFontRef;
+        fn CTFontCopyDefaultCascadeListForLanguages(
+            font: CTFontRef,
+            language_pref_list: CFArrayRef,
+        ) -> CFArrayRef;
+    }
+
+    pub struct CachedCfCharSet(CFCharacterSetRef);
+
+    unsafe impl Send for CachedCfCharSet {}
+
+    impl Drop for CachedCfCharSet {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    impl CachedCfCharSet {
+        pub fn has_char(&self, codepoint: u32) -> bool {
+            !self.0.is_null()
+                && unsafe { CFCharacterSetIsLongCharacterMember(self.0, codepoint) != 0 }
+        }
+    }
+
+    unsafe fn cfstring_new(s: &str) -> CFStringRef {
+        unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                s.as_ptr(),
+                s.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        }
+    }
+
+    unsafe fn cfstring_to_string(s: CFStringRef) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let mut buf = [0 as c_char; 512];
+        let ok = unsafe {
+            CFStringGetCString(
+                s,
+                buf.as_mut_ptr(),
+                buf.len() as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok != 0 {
+            let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
+            cstr.to_str().ok().map(str::to_string)
+        } else {
+            None
+        }
+    }
+
+    pub fn family_charset(family: &str) -> Option<CachedCfCharSet> {
+        unsafe {
+            let cf_fam = cfstring_new(family);
+            if cf_fam.is_null() {
+                return None;
+            }
+            let keys = [kCTFontFamilyNameAttribute as CFTypeRef];
+            let vals = [cf_fam as CFTypeRef];
+            let attrs = CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                vals.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            CFRelease(cf_fam);
+            if attrs.is_null() {
+                return None;
+            }
+            let desc = CTFontDescriptorCreateWithAttributes(attrs);
+            CFRelease(attrs);
+            if desc.is_null() {
+                return None;
+            }
+            let font = CTFontCreateWithFontDescriptor(desc, 12.0, ptr::null());
+            CFRelease(desc);
+            if font.is_null() {
+                return None;
+            }
+            // CoreText substitutes Helvetica silently when a family doesn't exist;
+            // verify the resolved family name before trusting its character set.
+            let actual_cf = CTFontCopyFamilyName(font);
+            let actual = cfstring_to_string(actual_cf);
+            if !actual_cf.is_null() {
+                CFRelease(actual_cf);
+            }
+            let req_stripped = family.trim().trim_start_matches('.');
+            let matches = actual
+                .as_deref()
+                .is_some_and(|a| a.trim_start_matches('.').eq_ignore_ascii_case(req_stripped));
+            if !matches {
+                CFRelease(font);
+                return None;
+            }
+            let cset = CTFontCopyCharacterSet(font);
+            CFRelease(font);
+            if cset.is_null() {
+                None
+            } else {
+                Some(CachedCfCharSet(cset))
+            }
+        }
+    }
+
+    pub fn default_monospace_family() -> Option<String> {
+        unsafe {
+            let font = CTFontCreateUIFontForLanguage(
+                K_CT_FONT_UI_FONT_USER_FIXED_PITCH,
+                12.0,
+                ptr::null(),
+            );
+            if font.is_null() {
+                return None;
+            }
+            let cf_name = CTFontCopyFamilyName(font);
+            let name = cfstring_to_string(cf_name);
+            if !cf_name.is_null() {
+                CFRelease(cf_name);
+            }
+            CFRelease(font);
+            name
+        }
+    }
+
+    pub fn cascade_families(lang: Option<&str>) -> Vec<String> {
+        unsafe {
+            let mut base_font = CTFontCreateUIFontForLanguage(
+                K_CT_FONT_UI_FONT_USER_FIXED_PITCH,
+                12.0,
+                ptr::null(),
+            );
+            if base_font.is_null() {
+                base_font =
+                    CTFontCreateUIFontForLanguage(K_CT_FONT_UI_FONT_SYSTEM, 12.0, ptr::null());
+            }
+            if base_font.is_null() {
+                return Vec::new();
+            }
+
+            let mut owned_lang_cf: Vec<CFStringRef> = Vec::new();
+            let mut lang_vals: Vec<CFTypeRef> = Vec::new();
+            if let Some(l) = lang {
+                let normalized = normalize_apple_lang_tag(l);
+                if !normalized.is_empty() {
+                    let cf = cfstring_new(normalized);
+                    if !cf.is_null() {
+                        owned_lang_cf.push(cf);
+                        lang_vals.push(cf);
+                    }
+                }
+            }
+            let preferred = CFLocaleCopyPreferredLanguages();
+            if !preferred.is_null() {
+                let count = CFArrayGetCount(preferred);
+                for i in 0..count {
+                    lang_vals.push(CFArrayGetValueAtIndex(preferred, i));
+                }
+            }
+
+            let lang_array = if lang_vals.is_empty() {
+                ptr::null()
+            } else {
+                CFArrayCreate(
+                    ptr::null(),
+                    lang_vals.as_ptr(),
+                    lang_vals.len() as CFIndex,
+                    &kCFTypeArrayCallBacks,
+                )
+            };
+
+            let cascade = CTFontCopyDefaultCascadeListForLanguages(base_font, lang_array);
+
+            if !lang_array.is_null() {
+                CFRelease(lang_array);
+            }
+            if !preferred.is_null() {
+                CFRelease(preferred);
+            }
+            for cf in owned_lang_cf {
+                CFRelease(cf);
+            }
+            CFRelease(base_font);
+
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            if !cascade.is_null() {
+                let count = CFArrayGetCount(cascade);
+                for i in 0..count {
+                    let desc = CFArrayGetValueAtIndex(cascade, i) as CTFontDescriptorRef;
+                    if desc.is_null() {
+                        continue;
+                    }
+                    let fam_cf = CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute);
+                    if let Some(fam) = cfstring_to_string(fam_cf) {
+                        let lower = fam.to_ascii_lowercase();
+                        if seen.insert(lower) {
+                            out.push(fam);
+                        }
+                    }
+                    if !fam_cf.is_null() {
+                        CFRelease(fam_cf);
+                    }
+                }
+                CFRelease(cascade);
+            }
+            out
+        }
+    }
+}
+
+pub fn resolve_family_name_system(all_names: &[String], requested: &str) -> String {
+    let trimmed = requested.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let is_mono_alias = lower.is_empty()
+        || lower == "monospace"
+        || lower == "fixed"
+        || lower == "mono"
+        || lower == "default";
+    let is_sans_alias = lower == "sans-serif" || lower == "sans" || lower == "variable-pitch";
+    let is_serif_alias = lower == "serif";
+
+    if !is_mono_alias && !is_sans_alias && !is_serif_alias {
+        if let Some(canon) = canonicalize_family_name(all_names, trimmed) {
+            return canon;
+        }
+        #[cfg(target_os = "macos")]
+        if macos_coretext::family_charset(trimmed).is_some() {
+            return trimmed.to_string();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if is_mono_alias || is_sans_alias || is_serif_alias {
+        let generic = if is_sans_alias {
+            "sans-serif"
+        } else if is_serif_alias {
+            "serif"
+        } else {
+            "monospace"
+        };
+        if let Some(resolved) = linux_fontconfig::resolve_generic_alias(generic)
+            && let Some(canon) = canonicalize_family_name(all_names, &resolved)
+        {
+            return canon;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if is_mono_alias
+        && let Some(resolved) = macos_coretext::default_monospace_family()
+        && let Some(canon) = canonicalize_family_name(all_names, &resolved)
+    {
+        return canon;
+    }
+
+    resolve_family_name(all_names, requested)
+}
+
 fn write_cstr_buf(buf: &mut [c_char; 128], value: &str) {
     buf.fill(0);
     let bytes = value.as_bytes();
@@ -1091,6 +2005,61 @@ mod tests {
         assert_eq!(map_emacs_weight_u16(200), 700);
         assert_eq!(map_emacs_weight(0), FontWeight::THIN);
         assert_eq!(map_emacs_weight(-1), FontWeight::NORMAL);
+    }
+
+    #[test]
+    fn normalizes_apple_lang_tags_and_dotted_family_names() {
+        assert_eq!(normalize_apple_lang_tag("zh_CN"), "zh-Hans");
+        assert_eq!(normalize_apple_lang_tag("zh-tw"), "zh-Hant");
+        assert_eq!(normalize_apple_lang_tag("zh-Hant-HK"), "zh-Hant");
+        assert_eq!(normalize_apple_lang_tag("ja_JP"), "ja");
+        assert_eq!(normalize_apple_lang_tag("ko-KR"), "ko");
+        assert_eq!(normalize_apple_lang_tag("en_US"), "en_US");
+
+        let available = vec![
+            ".SystemUIFont".to_string(),
+            "Noto Sans CJK SC".to_string(),
+            "PingFang SC".to_string(),
+        ];
+        assert_eq!(
+            canonicalize_family_name(&available, "SystemUIFont").as_deref(),
+            Some(".SystemUIFont")
+        );
+        assert_eq!(
+            canonicalize_family_name(&available, "noto sans cjk sc").as_deref(),
+            Some("Noto Sans CJK SC")
+        );
+        assert_eq!(
+            canonicalize_family_name(&available, ".PingFang SC").as_deref(),
+            Some("PingFang SC")
+        );
+        assert_eq!(canonicalize_family_name(&available, "Missing"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fontconfig_matches_cjk_families_when_available() {
+        let matches = linux_fontconfig::match_families(None, Some("zh-cn"), &[0x5B57], false);
+        if matches.is_empty() {
+            return;
+        }
+        for family in &matches {
+            assert!(
+                linux_fontconfig::family_charset(family)
+                    .is_some_and(|charset| charset.has_char(0x5B57)),
+                "{family} lacks the required CJK character"
+            );
+        }
+        assert!(
+            matches.iter().any(|family| {
+                let lower = family.to_ascii_lowercase();
+                lower.contains("cjk")
+                    || lower.contains("noto")
+                    || lower.contains("source han")
+                    || lower.contains("wenquanyi")
+            }),
+            "expected a CJK family in fontconfig matches: {matches:?}"
+        );
     }
 
     #[test]

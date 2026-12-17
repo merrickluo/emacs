@@ -286,6 +286,15 @@ extern bool gpui_rust_font_family_name (size_t index, char *buf,
 extern size_t gpui_rust_font_list_faces (const char *family,
                                          struct gpui_font_face_info *out_faces,
                                          size_t max_faces);
+extern int gpui_rust_font_family_has_char (const char *family,
+                                           uint32_t codepoint);
+extern size_t gpui_rust_font_match_families (const char *family,
+                                             const char *lang,
+                                             const uint32_t *required_chars,
+                                             size_t required_count,
+                                             int any_char,
+                                             char *out_buf,
+                                             size_t out_len);
 extern bool gpui_rust_font_open (const char *family, int32_t weight,
                                  int32_t slant, float pixel_size,
                                  struct gpui_font_metrics *out);

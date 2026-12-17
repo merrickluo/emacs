@@ -326,4 +326,34 @@
         (let ((it-slant (font-get (font-at 2) :slant)))
           (should (memq it-slant '(italic oblique))))))))
 
+(ert-deftest gpuiterm-tests-cjk-fallback-fonts ()
+  "CJK text resolves through OS font fallback instead of showing tofu boxes."
+  (skip-unless (eq (window-system) 'gpui))
+  (redisplay t)
+  (let* ((registry-fonts (list-fonts (font-spec :registry "gb2312.1980-0")))
+         (lang-fonts (list-fonts (font-spec :registry "iso10646-1" :lang 'zh)))
+         (preferred-installed
+          (catch 'found
+            (dolist (entity registry-fonts)
+              (let ((family (symbol-name (font-get entity :family))))
+                (when (string-match-p "Noto Sans CJK\\|PingFang\\|Source Han"
+                                      family)
+                  (throw 'found t))))
+            nil)))
+    (should registry-fonts)
+    (should lang-fonts)
+    (with-temp-buffer
+      (insert "abc移居香港")
+      (set-window-buffer (selected-window) (current-buffer))
+      (redisplay t)
+      (let* ((latin (font-at 1))
+             (cjk (font-at 4))
+             (family (and cjk (symbol-name (font-get cjk :family)))))
+        (should latin)
+        (should cjk)
+        (should-not (eq latin cjk))
+        (should family)
+        (when preferred-installed
+          (should-not (string-equal (downcase family) "unifont")))))))
+
 ;;; gpuiterm-tests.el ends here
