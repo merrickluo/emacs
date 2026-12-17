@@ -2681,6 +2681,14 @@ async fn handle_commands(
                             cx.notify();
                         });
                         child_to_parent.insert(window_id, top_id);
+                        if (parent_sf - 1.0).abs() > 0.001 {
+                            push_event(GpuiEvent {
+                                kind: GPUI_EVENT_SCALE_CHANGED,
+                                window_id,
+                                delta_x: parent_sf,
+                                ..Default::default()
+                            });
+                        }
                         let queued = pending.finish_create(window_id);
                         for cmd in queued.into_iter().rev() {
                             inbox.push_front(cmd);
