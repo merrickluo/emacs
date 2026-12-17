@@ -251,6 +251,9 @@ extern void syms_of_gpuiterm (void);
 extern void syms_of_gpuifns (void);
 extern void syms_of_gpuifont (void);
 extern void syms_of_gpuiselect (void);
+#ifdef HAVE_EXT_MENU_BAR
+extern void gpui_activate_menubar (struct frame *f);
+#endif
 extern uint32_t gpuifont_get_handle (struct font *font);
 extern int gpui_draw_glyphs_text (struct glyph_string *s, int from, int to,
 				  int x, int y, bool with_background);

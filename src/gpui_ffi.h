@@ -44,7 +44,8 @@ enum gpui_event_kind
   GPUI_EVENT_TEXT_COMMIT = 12,
   GPUI_EVENT_APPEARANCE = 14,
   GPUI_EVENT_DROP_FILES = 15,
-  GPUI_EVENT_SCROLL_BAR = 16
+  GPUI_EVENT_SCROLL_BAR = 16,
+  GPUI_EVENT_MENU_BAR = 17
 };
 
 enum gpui_scroll_bar_part_ffi
@@ -339,6 +340,9 @@ extern int32_t gpui_rust_show_popup_menu (uint64_t window_id,
                                           const char *title,
                                           const struct gpui_menu_item *items,
                                           size_t count);
+extern void gpui_rust_set_menu_bar (uint64_t window_id,
+                                    const struct gpui_menu_item *items,
+                                    size_t count);
 extern int32_t gpui_rust_show_dialog (uint64_t window_id,
                                       const char *header,
                                       const char *message,

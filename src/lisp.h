@@ -3944,7 +3944,8 @@ struct frame;
 
 /* Define if the windowing system provides a menu bar.  */
 #if defined (USE_X_TOOLKIT) || defined (HAVE_NTGUI) \
-  || defined (HAVE_NS) || defined (USE_GTK) || defined (HAVE_HAIKU)
+  || defined (HAVE_NS) || defined (USE_GTK) || defined (HAVE_HAIKU) \
+  || (defined (HAVE_GPUI) && defined (DARWIN_OS))
 #define HAVE_EXT_MENU_BAR true
 #endif
 

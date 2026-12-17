@@ -55,6 +55,10 @@ get_keysym_name (int keysym)
 static bool gpui_main_thread_active;
 static int gpui_event_fd = -1;
 static bool any_help_event_p;
+#ifdef HAVE_EXT_MENU_BAR
+static struct frame *gpui_last_menubar_frame;
+static bool gpui_in_set_menubar;
+#endif
 
 struct gpui_emacs_thread_args
 {
@@ -295,6 +299,10 @@ gpui_new_focus_frame (struct gpui_display_info *dpyinfo, struct frame *frame)
 
   dpyinfo->focused_frame = frame;
   gpui_update_highlight_frame (dpyinfo);
+#ifdef HAVE_EXT_MENU_BAR
+  if (frame && !FRAME_EXTERNAL_MENU_BAR (frame) && gpui_last_menubar_frame)
+    free_frame_menubar (gpui_last_menubar_frame);
+#endif
 }
 
 static bool
@@ -529,7 +537,13 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  break;
 
 	case GPUI_EVENT_CLOSE:
-	  if (!f)
+	  if (!f && ev.window_id == 0)
+	    {
+	      f = dpyinfo->focus_event_frame;
+	      if (!f || !FRAME_LIVE_P (f) || !FRAME_GPUI_P (f))
+		f = SELECTED_FRAME ();
+	    }
+	  if (!f || !FRAME_LIVE_P (f) || !FRAME_GPUI_P (f))
 	    break;
 	  inev.kind = DELETE_WINDOW_EVENT;
 	  inev.timestamp = ev.timestamp_ms;
@@ -833,6 +847,27 @@ gpui_read_socket (struct terminal *terminal, struct input_event *hold_quit)
 	  }
 	  break;
 
+#ifdef HAVE_EXT_MENU_BAR
+	case GPUI_EVENT_MENU_BAR:
+	  if (!f && ev.window_id == 0)
+	    f = SELECTED_FRAME ();
+	  if (!f || !FRAME_LIVE_P (f) || !FRAME_GPUI_P (f)
+	      || !FRAME_EXTERNAL_MENU_BAR (f))
+	    break;
+	  {
+	    int32_t item_id = (int32_t) ev.code;
+	    if (item_id >= 0 && item_id < f->menu_bar_items_used
+		&& VECTORP (f->menu_bar_vector))
+	      {
+		find_and_call_menu_selection (f, f->menu_bar_items_used,
+					      f->menu_bar_vector,
+					      (void *) (intptr_t) item_id);
+		count++;
+	      }
+	  }
+	  break;
+#endif
+
 	default:
 	  break;
 	}
@@ -879,6 +914,32 @@ DEFUN ("menu-or-popup-active-p", Fmenu_or_popup_active_p,
   (void)
 {
   return gpui_popup_activated_flag ? Qt : Qnil;
+}
+
+static uint32_t
+gpui_menu_item_flags (Lisp_Object name, Lisp_Object enable, Lisp_Object def,
+		      Lisp_Object type, Lisp_Object selected, bool has_sub)
+{
+  uint32_t flags = 0;
+
+  if (NILP (def) && STRINGP (name)
+      && menu_separator_name_p (SSDATA (name)))
+    flags |= GPUI_MENU_SEPARATOR;
+  else
+    {
+      if (!NILP (enable))
+	flags |= GPUI_MENU_ENABLED;
+      if (has_sub)
+	flags |= GPUI_MENU_SUBMENU;
+      if (EQ (type, QCtoggle))
+	flags |= GPUI_MENU_TOGGLE;
+      else if (EQ (type, QCradio))
+	flags |= GPUI_MENU_RADIO;
+      if (!NILP (selected))
+	flags |= GPUI_MENU_SELECTED;
+    }
+
+  return flags;
 }
 
 static Lisp_Object
@@ -966,27 +1027,11 @@ gpui_menu_show (struct frame *f, int x, int y, int menuflags,
 	  Lisp_Object selected = AREF (menu_items, i + MENU_ITEMS_ITEM_SELECTED);
 	  bool has_sub = (i + MENU_ITEMS_ITEM_LENGTH < menu_items_used
 			  && NILP (AREF (menu_items, i + MENU_ITEMS_ITEM_LENGTH)));
-	  uint32_t flags = 0;
+	  uint32_t flags = gpui_menu_item_flags (name, enable, def,
+						 type, selected, has_sub);
 
 	  entry = value;
 	  last_item_id = (int32_t) i;
-
-	  if (NILP (def) && STRINGP (name)
-	      && menu_separator_name_p (SSDATA (name)))
-	    flags |= GPUI_MENU_SEPARATOR;
-	  else
-	    {
-	      if (!NILP (enable))
-		flags |= GPUI_MENU_ENABLED;
-	      if (has_sub)
-		flags |= GPUI_MENU_SUBMENU;
-	      if (EQ (type, QCtoggle))
-		flags |= GPUI_MENU_TOGGLE;
-	      else if (EQ (type, QCradio))
-		flags |= GPUI_MENU_RADIO;
-	      if (!NILP (selected))
-		flags |= GPUI_MENU_SELECTED;
-	    }
 
 	  items[count++] = (struct gpui_menu_item) {
 	    .id = (int32_t) i,
@@ -1072,6 +1117,253 @@ gpui_menu_show (struct frame *f, int x, int y, int menuflags,
   SAFE_FREE ();
   return Qnil;
 }
+
+#ifdef HAVE_EXT_MENU_BAR
+static void
+gpui_reset_in_set_menubar (void)
+{
+  gpui_in_set_menubar = false;
+}
+
+static void
+gpui_push_ffi_item (struct gpui_menu_item **items, size_t *count, size_t *cap,
+		    struct gpui_menu_item item)
+{
+  if (*count >= *cap)
+    {
+      *cap = *cap ? *cap * 2 : 64;
+      *items = xrealloc (*items, *cap * sizeof **items);
+    }
+  (*items)[(*count)++] = item;
+}
+
+void
+free_frame_menubar (struct frame *f)
+{
+  if (!f)
+    return;
+
+  f->menu_bar_items_used = 0;
+  if (f != gpui_last_menubar_frame)
+    return;
+
+  gpui_last_menubar_frame = NULL;
+  block_input ();
+  gpui_rust_set_menu_bar (0, NULL, 0);
+  unblock_input ();
+}
+
+void
+set_frame_menubar (struct frame *f, bool deep_p)
+{
+  if (gpui_in_set_menubar || !f || !FRAME_LIVE_P (f) || !FRAME_GPUI_P (f)
+      || f != SELECTED_FRAME () || !FRAME_EXTERNAL_MENU_BAR (f)
+      || !FRAME_GPUI_WINDOW (f))
+    return;
+
+  gpui_in_set_menubar = true;
+  specpdl_ref specpdl_count = SPECPDL_INDEX ();
+  record_unwind_protect_void (gpui_reset_in_set_menubar);
+  record_unwind_current_buffer ();
+  specbind (Qinhibit_quit, Qt);
+  specbind (Qdebug_on_next_call, Qnil);
+  record_unwind_save_match_data ();
+  if (NILP (Voverriding_local_map_menu_flag))
+    {
+      specbind (Qoverriding_terminal_local_map, Qnil);
+      specbind (Qoverriding_local_map, Qnil);
+    }
+
+  set_buffer_internal_1 (XBUFFER (XWINDOW (FRAME_SELECTED_WINDOW (f))->contents));
+
+  bool owfi = waiting_for_input;
+  waiting_for_input = 0;
+
+  XSETFRAME (Vmenu_updating_frame, f);
+
+  if (deep_p)
+    {
+      safe_run_hooks (Qactivate_menubar_hook);
+      safe_run_hooks (Qmenu_bar_update_hook);
+      fset_menu_bar_items (f, menu_bar_items (FRAME_MENU_BAR_ITEMS (f)));
+    }
+
+  Lisp_Object items = FRAME_MENU_BAR_ITEMS (f);
+  if (!VECTORP (items))
+    {
+      waiting_for_input = owfi;
+      unbind_to (specpdl_count, Qnil);
+      return;
+    }
+
+  USE_SAFE_ALLOCA;
+  int previous_menu_items_used = f->menu_bar_items_used;
+  Lisp_Object *previous_items;
+  SAFE_NALLOCA (previous_items, 1, previous_menu_items_used);
+  if (previous_menu_items_used > 0 && VECTORP (f->menu_bar_vector))
+    memcpy (previous_items, xvector_contents (f->menu_bar_vector),
+	    previous_menu_items_used * word_size);
+
+  ptrdiff_t subitems = ASIZE (items) / 4;
+  int *submenu_start;
+  int *submenu_end;
+  int *submenu_n_panes;
+  SAFE_NALLOCA (submenu_start, 1, subitems + 1);
+  SAFE_NALLOCA (submenu_end, 1, subitems);
+  SAFE_NALLOCA (submenu_n_panes, 1, subitems);
+
+  save_menu_items ();
+  menu_items = f->menu_bar_vector;
+  menu_items_allocated = VECTORP (menu_items) ? ASIZE (menu_items) : 0;
+  init_menu_items ();
+
+  ptrdiff_t n_submenus = 0;
+  for (ptrdiff_t k = 0; k < subitems; k++)
+    {
+      Lisp_Object key = AREF (items, 4 * k);
+      Lisp_Object string = AREF (items, 4 * k + 1);
+      Lisp_Object maps = AREF (items, 4 * k + 2);
+      if (NILP (string))
+	break;
+
+      submenu_start[k] = menu_items_used;
+      menu_items_n_panes = 0;
+      parse_single_submenu (key, string, maps);
+      submenu_n_panes[k] = menu_items_n_panes;
+      submenu_end[k] = menu_items_used;
+      n_submenus++;
+    }
+
+  submenu_start[n_submenus] = -1;
+  finish_menu_items ();
+  unuse_menu_items ();
+  waiting_for_input = owfi;
+
+  ptrdiff_t cmp;
+  for (cmp = 0; cmp < previous_menu_items_used; cmp++)
+    if (menu_items_used == cmp
+	|| !EQ (previous_items[cmp], AREF (menu_items, cmp)))
+      break;
+  if (cmp == menu_items_used && cmp == previous_menu_items_used
+      && cmp > 0 && f == gpui_last_menubar_frame)
+    {
+      discard_menu_items ();
+      SAFE_FREE ();
+      unbind_to (specpdl_count, Qnil);
+      return;
+    }
+
+  fset_menu_bar_vector (f, menu_items);
+  f->menu_bar_items_used = menu_items_used;
+  gpui_last_menubar_frame = f;
+
+  struct gpui_menu_item *ffi_items = NULL;
+  size_t ffi_count = 0, ffi_cap = 0;
+  char **str_pool = NULL;
+  size_t str_pool_len = 0, str_pool_cap = 0;
+  int32_t *parent_id_stack;
+  SAFE_NALLOCA (parent_id_stack, 1, menu_items_used + 1);
+
+  for (ptrdiff_t k = 0; k < n_submenus; k++)
+    {
+      int32_t top_id = -(int32_t) (k + 2);
+      Lisp_Object top_label = AREF (items, 4 * k + 1);
+      gpui_push_ffi_item (&ffi_items, &ffi_count, &ffi_cap,
+			  (struct gpui_menu_item) {
+			    .id = top_id,
+			    .parent_id = -1,
+			    .flags = GPUI_MENU_SUBMENU | GPUI_MENU_ENABLED,
+			    .label = gpui_cstr_utf8 (top_label, &str_pool,
+						     &str_pool_len,
+						     &str_pool_cap),
+			    .shortcut = NULL,
+			  });
+
+      int submenu_depth = 0;
+      int32_t cur_parent_id = top_id;
+      int32_t last_item_id = top_id;
+      bool seen_top_item = false;
+
+      for (ptrdiff_t i = submenu_start[k]; i < submenu_end[k]; )
+	{
+	  if (NILP (AREF (menu_items, i)))
+	    {
+	      parent_id_stack[submenu_depth++] = cur_parent_id;
+	      cur_parent_id = last_item_id;
+	      i++;
+	    }
+	  else if (EQ (AREF (menu_items, i), Qlambda))
+	    {
+	      if (submenu_depth > 0)
+		cur_parent_id = parent_id_stack[--submenu_depth];
+	      i++;
+	    }
+	  else if (EQ (AREF (menu_items, i), Qt))
+	    {
+	      if (submenu_depth == 0 && submenu_n_panes[k] > 1 && seen_top_item)
+		gpui_push_ffi_item (&ffi_items, &ffi_count, &ffi_cap,
+				    (struct gpui_menu_item) {
+				      .id = -1,
+				      .parent_id = top_id,
+				      .flags = GPUI_MENU_SEPARATOR,
+				    });
+	      i += MENU_ITEMS_PANE_LENGTH;
+	    }
+	  else if (EQ (AREF (menu_items, i), Qquote))
+	    i += 1;
+	  else
+	    {
+	      Lisp_Object name = AREF (menu_items, i + MENU_ITEMS_ITEM_NAME);
+	      Lisp_Object enable = AREF (menu_items, i + MENU_ITEMS_ITEM_ENABLE);
+	      Lisp_Object descrip = AREF (menu_items, i + MENU_ITEMS_ITEM_EQUIV_KEY);
+	      Lisp_Object def = AREF (menu_items, i + MENU_ITEMS_ITEM_DEFINITION);
+	      Lisp_Object type = AREF (menu_items, i + MENU_ITEMS_ITEM_TYPE);
+	      Lisp_Object selected = AREF (menu_items, i + MENU_ITEMS_ITEM_SELECTED);
+	      bool has_sub = (i + MENU_ITEMS_ITEM_LENGTH < submenu_end[k]
+			      && NILP (AREF (menu_items,
+					     i + MENU_ITEMS_ITEM_LENGTH)));
+	      uint32_t flags = gpui_menu_item_flags (name, enable, def,
+						     type, selected, has_sub);
+	      last_item_id = (int32_t) i;
+	      if (submenu_depth == 0)
+		seen_top_item = true;
+	      gpui_push_ffi_item (&ffi_items, &ffi_count, &ffi_cap,
+				  (struct gpui_menu_item) {
+				    .id = (int32_t) i,
+				    .parent_id = cur_parent_id,
+				    .flags = flags,
+				    .label = gpui_cstr_utf8 (name, &str_pool,
+							     &str_pool_len,
+							     &str_pool_cap),
+				    .shortcut = gpui_cstr_utf8 (descrip,
+								&str_pool,
+								&str_pool_len,
+								&str_pool_cap),
+				  });
+	      i += MENU_ITEMS_ITEM_LENGTH;
+	    }
+	}
+    }
+
+  block_input ();
+  gpui_rust_set_menu_bar (FRAME_GPUI_WINDOW (f), ffi_items, ffi_count);
+  unblock_input ();
+
+  for (size_t s = 0; s < str_pool_len; s++)
+    xfree (str_pool[s]);
+  xfree (str_pool);
+  xfree (ffi_items);
+  SAFE_FREE ();
+  unbind_to (specpdl_count, Qnil);
+}
+
+void
+gpui_activate_menubar (struct frame *f)
+{
+  if (FRAME_EXTERNAL_MENU_BAR (f))
+    set_frame_menubar (f, true);
+}
+#endif /* HAVE_EXT_MENU_BAR */
 
 static Lisp_Object
 gpui_popup_dialog (struct frame *f, Lisp_Object header, Lisp_Object contents)
@@ -3283,6 +3575,9 @@ gpui_free_frame_resources (struct frame *f)
   Mouse_HLInfo *hlinfo = MOUSE_HL_INFO (f);
 
   check_window_system (f);
+#ifdef HAVE_EXT_MENU_BAR
+  free_frame_menubar (f);
+#endif
   block_input ();
 
   free_frame_faces (f);
@@ -3510,6 +3805,9 @@ gpui_term_init (void)
   terminal->delete_terminal_hook = gpui_delete_terminal;
   terminal->get_string_resource_hook = gpui_get_string_resource;
   terminal->menu_show_hook = gpui_menu_show;
+#ifdef HAVE_EXT_MENU_BAR
+  terminal->activate_menubar_hook = gpui_activate_menubar;
+#endif
   terminal->popup_dialog_hook = gpui_popup_dialog;
   terminal->change_tab_bar_height_hook = gpui_change_tab_bar_height;
   terminal->change_tool_bar_height_hook = gpui_change_tool_bar_height;
@@ -3567,6 +3865,7 @@ syms_of_gpuiterm (void)
   DEFSYM (Qx_underline_at_descent_line,
 	  "x-underline-at-descent-line");
   DEFSYM (Qul, "ul");
+  DEFSYM (Qdebug_on_next_call, "debug-on-next-call");
 
   DEFVAR_BOOL ("x-use-underline-position-properties",
 	       x_use_underline_position_properties,

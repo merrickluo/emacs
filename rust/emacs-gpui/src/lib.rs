@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext, AsyncApp, BorderStyle, Bounds, ClipboardItem, Context, Corners, CursorStyle,
     DisplayId, Edges, ElementInputHandler, EntityInputHandler, ExternalPaths, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels,
-    Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled, Subscription,
-    TextSystem, TitlebarOptions, TouchPhase, UTF16Selection, Window, WindowAppearance,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, anchored, canvas,
-    deferred, div, fill, point, px, quad, rgb, size, transparent_black,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Menu, MenuItem, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, NoAction,
+    ParentElement, Pixels, Point, QuitMode, Render, RenderImage, ScrollDelta, ScrollEvent, Styled,
+    Subscription, SystemMenuType, TextSystem, TitlebarOptions, TouchPhase, UTF16Selection, Window,
+    WindowAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions,
+    anchored, canvas, deferred, div, fill, point, px, quad, rgb, size, transparent_black,
 };
 
 use fonts::{FontRegistry, GpuiFontFaceInfo, GpuiFontMetrics, GpuiGlyphExtents};
@@ -47,6 +47,7 @@ pub const GPUI_EVENT_TEXT_COMMIT: u32 = 12;
 pub const GPUI_EVENT_APPEARANCE: u32 = 14;
 pub const GPUI_EVENT_DROP_FILES: u32 = 15;
 pub const GPUI_EVENT_SCROLL_BAR: u32 = 16;
+pub const GPUI_EVENT_MENU_BAR: u32 = 17;
 
 pub const GPUI_SB_ABOVE_BEFORE: u8 = 0;
 pub const GPUI_SB_BELOW_AFTER: u8 = 1;
@@ -166,6 +167,94 @@ struct DialogState {
 
 fn children_for_parent<'a>(items: &'a [PopupMenuItem], parent_id: i32) -> Vec<&'a PopupMenuItem> {
     items.iter().filter(|it| it.parent_id == parent_id).collect()
+}
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = emacs_gpui, no_json, no_register)]
+struct EmacsMenuAction {
+    window_id: u64,
+    item_id: i32,
+}
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = emacs_gpui, no_json, no_register)]
+struct HideApp;
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = emacs_gpui, no_json, no_register)]
+struct HideOtherApps;
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = emacs_gpui, no_json, no_register)]
+struct UnhideAllApps;
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = emacs_gpui, no_json, no_register)]
+struct QuitApp;
+
+fn build_native_menu_items(
+    window_id: u64,
+    items: &[PopupMenuItem],
+    parent_id: i32,
+    depth: usize,
+) -> Vec<MenuItem> {
+    if depth >= 16 {
+        return Vec::new();
+    }
+    children_for_parent(items, parent_id)
+        .into_iter()
+        .map(|item| {
+            if item.separator() {
+                MenuItem::separator()
+            } else if item.submenu() {
+                let children = build_native_menu_items(window_id, items, item.id, depth + 1);
+                MenuItem::submenu(
+                    Menu::new(item.label.clone())
+                        .items(children)
+                        .disabled(!item.enabled()),
+                )
+            } else if item.title() || !item.enabled() {
+                MenuItem::action(item.label.clone(), NoAction)
+                    .checked(item.selected())
+                    .disabled(true)
+            } else {
+                MenuItem::action(
+                    item.label.clone(),
+                    EmacsMenuAction {
+                        window_id,
+                        item_id: item.id,
+                    },
+                )
+                .checked(item.selected())
+            }
+        })
+        .collect()
+}
+
+fn build_native_menu_bar(window_id: u64, items: &[PopupMenuItem]) -> Vec<Menu> {
+    let mut menus = vec![Menu::new("Emacs").items([
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Emacs", HideApp),
+        MenuItem::action("Hide Others", HideOtherApps),
+        MenuItem::action("Show All", UnhideAllApps),
+        MenuItem::separator(),
+        MenuItem::action("Quit Emacs", QuitApp),
+    ])];
+
+    for item in children_for_parent(items, -1) {
+        if item.separator() || item.title() {
+            continue;
+        }
+        let children = build_native_menu_items(window_id, items, item.id, 0);
+        menus.push(
+            Menu::new(item.label.clone())
+                .items(children)
+                .disabled(!item.enabled()),
+        );
+    }
+
+    menus
 }
 
 fn step_selectable_index(
@@ -571,6 +660,10 @@ enum GpuiCommand {
         message: String,
         buttons: Vec<PopupMenuItem>,
         reply: ModalReply,
+    },
+    SetMenuBar {
+        window_id: u64,
+        items: Vec<PopupMenuItem>,
     },
     SetTextRenderingMode(u32),
     Shutdown,
@@ -2355,6 +2448,7 @@ async fn handle_commands(
 ) {
     let mut windows: HashMap<u64, WindowHandle<EmacsWindowView>> = HashMap::new();
     let mut child_to_parent: HashMap<u64, u64> = HashMap::new();
+    let mut last_menu_bar: Option<(u64, Vec<PopupMenuItem>)> = None;
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -3111,6 +3205,18 @@ async fn handle_commands(
                     cx.notify();
                 });
             }
+            GpuiCommand::SetMenuBar { window_id, items } => {
+                let unchanged = last_menu_bar
+                    .as_ref()
+                    .is_some_and(|(prev_win, prev_items)| {
+                        *prev_win == window_id && *prev_items == items
+                    });
+                if !unchanged {
+                    let menus = build_native_menu_bar(window_id, &items);
+                    last_menu_bar = Some((window_id, items));
+                    let _ = cx.update(|cx| cx.set_menus(menus));
+                }
+            }
             GpuiCommand::SetTextRenderingMode(mode) => {
                 let trm = match mode {
                     1 => gpui::TextRenderingMode::Subpixel,
@@ -3179,6 +3285,27 @@ pub extern "C" fn gpui_rust_run_app() {
             let _ = rt.text_system.set(cx.text_system().clone());
             cx.set_text_rendering_mode(gpui::TextRenderingMode::Grayscale);
             refresh_monitors(cx);
+
+            cx.on_action(|action: &EmacsMenuAction, _cx| {
+                push_event(GpuiEvent {
+                    kind: GPUI_EVENT_MENU_BAR,
+                    code: action.item_id as u32,
+                    window_id: action.window_id,
+                    ..Default::default()
+                });
+            });
+            cx.on_action(|_: &HideApp, cx| cx.hide());
+            cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+            cx.on_action(|_: &UnhideAllApps, cx| cx.unhide_other_apps());
+            cx.on_action(|_: &QuitApp, _cx| {
+                push_event(GpuiEvent {
+                    kind: GPUI_EVENT_CLOSE,
+                    window_id: 0,
+                    ..Default::default()
+                });
+            });
+            #[cfg(target_os = "macos")]
+            cx.set_menus(build_native_menu_bar(0, &[]));
 
             let cmd_rx = rt.cmd_rx.lock().ok().and_then(|mut guard| guard.take());
             if let Some(rx) = cmd_rx {
@@ -3538,6 +3665,22 @@ pub extern "C" fn gpui_rust_show_popup_menu(
         return -1;
     }
     wait_modal_reply(&reply)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_rust_set_menu_bar(
+    window_id: u64,
+    items: *const GpuiMenuItemFFI,
+    count: usize,
+) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    let parsed = parse_menu_items(items, count);
+    let _ = rt.cmd_tx.send_blocking(GpuiCommand::SetMenuBar {
+        window_id,
+        items: parsed,
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -4705,5 +4848,150 @@ mod tests {
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
 
         wakeup.close();
+    }
+
+    #[test]
+    fn builds_native_menu_bar_with_app_menu_and_hierarchy() {
+        let empty = build_native_menu_bar(1, &[]);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].name.as_ref(), "Emacs");
+
+        let items = vec![
+            PopupMenuItem {
+                id: -2,
+                parent_id: -1,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "File".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 3,
+                parent_id: -2,
+                flags: GPUI_MENU_ENABLED,
+                label: "Open File...".to_string(),
+                shortcut: "C-x C-f".to_string(),
+            },
+            PopupMenuItem {
+                id: -1,
+                parent_id: -2,
+                flags: GPUI_MENU_SEPARATOR,
+                label: String::new(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 11,
+                parent_id: -2,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "Recent".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 19,
+                parent_id: 11,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_TOGGLE | GPUI_MENU_SELECTED,
+                label: "Remember Recent".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 27,
+                parent_id: -2,
+                flags: 0,
+                label: "Unavailable".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 35,
+                parent_id: -2,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_TITLE,
+                label: "Section Header".to_string(),
+                shortcut: String::new(),
+            },
+        ];
+
+        let menus = build_native_menu_bar(42, &items);
+        assert_eq!(menus.len(), 2);
+        assert_eq!(menus[0].name.as_ref(), "Emacs");
+        assert_eq!(menus[1].name.as_ref(), "File");
+        assert!(!menus[1].disabled);
+        assert_eq!(menus[1].items.len(), 5);
+
+        match &menus[1].items[0] {
+            MenuItem::Action {
+                name,
+                action,
+                disabled,
+                checked,
+                ..
+            } => {
+                assert_eq!(name.as_ref(), "Open File...");
+                assert!(!disabled);
+                assert!(!checked);
+                let act = action
+                    .as_any()
+                    .downcast_ref::<EmacsMenuAction>()
+                    .expect("enabled leaf must carry EmacsMenuAction");
+                assert_eq!(act.window_id, 42);
+                assert_eq!(act.item_id, 3);
+            }
+            _ => panic!("expected Action at index 0"),
+        }
+        assert!(matches!(menus[1].items[1], MenuItem::Separator));
+        match &menus[1].items[2] {
+            MenuItem::Submenu(sub) => {
+                assert_eq!(sub.name.as_ref(), "Recent");
+                assert_eq!(sub.items.len(), 1);
+                assert!(sub.items[0].is_checked());
+                assert!(!sub.items[0].is_disabled());
+            }
+            _ => panic!("expected Submenu at index 2"),
+        }
+        for idx in [3, 4] {
+            match &menus[1].items[idx] {
+                MenuItem::Action {
+                    action, disabled, ..
+                } => {
+                    assert!(*disabled);
+                    assert!(action.as_any().downcast_ref::<NoAction>().is_some());
+                }
+                _ => panic!("expected disabled NoAction at index {idx}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_menu_bar_cycle_depth_guard_stops_recursion() {
+        let cyclic = vec![
+            PopupMenuItem {
+                id: -2,
+                parent_id: -1,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "Loop".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 5,
+                parent_id: -2,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "Self".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 6,
+                parent_id: 5,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "Child".to_string(),
+                shortcut: String::new(),
+            },
+            PopupMenuItem {
+                id: 5,
+                parent_id: 6,
+                flags: GPUI_MENU_ENABLED | GPUI_MENU_SUBMENU,
+                label: "Back".to_string(),
+                shortcut: String::new(),
+            },
+        ];
+
+        let menus = build_native_menu_bar(1, &cyclic);
+        assert_eq!(menus.len(), 2);
     }
 }

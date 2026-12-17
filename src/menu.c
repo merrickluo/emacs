@@ -872,8 +872,7 @@ update_submenu_strings (widget_value *first_wv)
 }
 
 #endif /* USE_X_TOOLKIT || USE_GTK || HAVE_NS || HAVE_NTGUI */
-#if defined (USE_X_TOOLKIT) || defined (USE_GTK) || defined (HAVE_NS) \
-  || defined (HAVE_NTGUI) || defined (HAVE_HAIKU)
+#ifdef HAVE_EXT_MENU_BAR
 
 /* Find the menu selection and store it in the keyboard buffer.
    F is the frame the menu is on.
@@ -962,7 +961,7 @@ find_and_call_menu_selection (struct frame *f, int menu_bar_items_used,
   SAFE_FREE ();
 }
 
-#endif /* USE_X_TOOLKIT || USE_GTK || HAVE_NS || HAVE_NTGUI || HAVE_HAIKU */
+#endif /* HAVE_EXT_MENU_BAR */
 
 #ifdef HAVE_NS
 /* As above, but return the menu selection instead of storing in kb buffer.

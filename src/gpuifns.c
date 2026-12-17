@@ -370,8 +370,6 @@ static void
 gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
 {
   int nlines;
-  int olines = FRAME_MENU_BAR_LINES (f);
-  int old_height = FRAME_MENU_BAR_HEIGHT (f);
 
   ((void) oldval);
   if (FRAME_TOOLTIP_P (f) || FRAME_MINIBUF_ONLY_P (f) || FRAME_PARENT_FRAME (f))
@@ -381,6 +379,28 @@ gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
     nlines = XFIXNAT (value);
   else
     nlines = 0;
+
+#ifdef HAVE_EXT_MENU_BAR
+  bool was_external = FRAME_EXTERNAL_MENU_BAR (f);
+
+  FRAME_MENU_BAR_LINES (f) = 0;
+  FRAME_MENU_BAR_HEIGHT (f) = 0;
+
+  if (nlines > 0)
+    {
+      FRAME_EXTERNAL_MENU_BAR (f) = 1;
+      if (!was_external && FRAME_GPUI_WINDOW (f) && f == SELECTED_FRAME ())
+	set_frame_menubar (f, true);
+    }
+  else
+    {
+      if (was_external)
+	free_frame_menubar (f);
+      FRAME_EXTERNAL_MENU_BAR (f) = 0;
+    }
+#else /* !HAVE_EXT_MENU_BAR */
+  int olines = FRAME_MENU_BAR_LINES (f);
+  int old_height = FRAME_MENU_BAR_HEIGHT (f);
 
   fset_redisplay (f);
   FRAME_MENU_BAR_LINES (f) = nlines;
@@ -406,6 +426,7 @@ gpui_set_menu_bar_lines (struct frame *f, Lisp_Object value, Lisp_Object oldval)
     }
   else
     adjust_frame_glyphs (f);
+#endif /* HAVE_EXT_MENU_BAR */
 }
 
 void
@@ -777,6 +798,11 @@ gpui_create_frame (Lisp_Object parms)
   }
 
   Vframe_list = Fcons (frame, Vframe_list);
+
+#ifdef HAVE_EXT_MENU_BAR
+  if (!minibuffer_only && FRAME_EXTERNAL_MENU_BAR (f) && f == SELECTED_FRAME ())
+    set_frame_menubar (f, true);
+#endif
 
   gui_default_parameter (f, parms, Qcursor_type, Qbox,
 			 "cursorType", "CursorType", RES_TYPE_SYMBOL);
@@ -1530,7 +1556,8 @@ gpui_frame_geometry (Lisp_Object frame, Lisp_Object attribute)
 		   Fcons (make_fixnum (0), make_fixnum (0))),
 	    Fcons (Qtitle_bar_size,
 		   Fcons (make_fixnum (0), make_fixnum (0))),
-	    Fcons (Qmenu_bar_external, Qnil),
+	    Fcons (Qmenu_bar_external,
+		   FRAME_EXTERNAL_MENU_BAR (f) ? Qt : Qnil),
 	    Fcons (Qmenu_bar_size,
 		   Fcons (make_fixnum (menu_bar_width),
 			  make_fixnum (menu_bar_height))),

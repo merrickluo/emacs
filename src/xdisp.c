@@ -14507,7 +14507,7 @@ update_menu_bar (struct frame *f, bool save_match_data, bool hooks_run, struct w
 #ifdef HAVE_EXT_MENU_BAR
 	  if (FRAME_WINDOW_P (f))
             {
-#if defined (HAVE_NS)
+#if defined (HAVE_NS) || (defined (HAVE_GPUI) && defined (DARWIN_OS))
               /* All frames on Mac OS share the same menubar.  So only
                  the selected frame should be allowed to set it.  */
               if (f == SELECTED_FRAME ())
@@ -27838,6 +27838,11 @@ display_menu_bar (struct window *w)
     return;
 #endif /* HAVE_HAIKU */
 
+#if defined (HAVE_GPUI) && defined (HAVE_EXT_MENU_BAR)
+  if (FRAME_GPUI_P (f))
+    return;
+#endif /* HAVE_GPUI && HAVE_EXT_MENU_BAR */
+
   /* Don't do all this if the frame's menu bar is not yet set.  */
   if (NILP (FRAME_MENU_BAR_ITEMS (f)))
     return;
@@ -27847,7 +27852,8 @@ display_menu_bar (struct window *w)
   init_iterator (&it, w, -1, -1, f->desired_matrix->rows, MENU_FACE_ID);
   it.first_visible_x = 0;
   it.last_visible_x = FRAME_PIXEL_WIDTH (f);
-#elif defined (HAVE_X_WINDOWS) || defined (HAVE_ANDROID) || defined (HAVE_GPUI)
+#elif defined (HAVE_X_WINDOWS) || defined (HAVE_ANDROID) \
+  || (defined (HAVE_GPUI) && !defined (HAVE_EXT_MENU_BAR))
   struct window *menu_window = NULL;
   struct face *face = FACE_FROM_ID (f, MENU_FACE_ID);
 
