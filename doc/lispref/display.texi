@@ -2603,10 +2603,11 @@ newline.  The property value can be one of several forms:
 @item t
 If the property value is @code{t}, the newline character has no
 effect on the displayed height of the line---the visible contents
-alone determine the height.  The @code{line-spacing} property of the
-newline, described below, is also ignored in this case.  This is
-useful for tiling small images (or image slices) without adding blank
-areas between the images.
+alone determine the height.  All @code{line-spacing} settings
+described below, including the @code{line-spacing} property of the
+newline, are ignored in this case.  This is useful for tiling small
+images (or image slices) without adding blank areas between the
+images.
 
 @item (@var{height} @var{total})
 If the property value is a list of the form shown, that adds extra

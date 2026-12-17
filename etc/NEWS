@@ -41,6 +41,11 @@ systems.
 
 ** Emacs now supports Unicode Standard version 18.0.
 
++++
+** A newline with 'line-height' property t now suppresses all line spacing.
+Previously, buffer and frame 'line-spacing' was still added to the line,
+which could leave gaps between tiled image slices.
+
 ---
 ** Emacs no longer kills child processes after EPIPE.
 Previously, Emacs would immediately kill a child process and set its

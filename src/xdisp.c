@@ -1615,6 +1615,23 @@ default_line_pixel_height (struct window *w)
 	      if (addon >= 0)
 		height += addon;
 	    }
+	  else if (CONSP (val))
+	    {
+	      Lisp_Object above = XCAR (val);
+	      Lisp_Object below = XCDR (val);
+
+	      if (RANGED_FIXNUMP (0, above, INT_MAX)
+		  && RANGED_FIXNUMP (0, below, INT_MAX))
+		height += XFIXNAT (above) + XFIXNAT (below);
+	      else if (FLOATP (above) && FLOATP (below))
+		{
+		  int addon = ((XFLOAT_DATA (above) + XFLOAT_DATA (below))
+			       * height + 0.5);
+
+		  if (addon >= 0)
+		    height += addon;
+		}
+	    }
 	}
       else
 	height += f->extra_line_spacing;
@@ -34019,6 +34036,24 @@ gui_produce_glyphs (struct it *it)
 
 	  if (EQ (height, Qt))
 	    {
+	      /* Remove line spacing already accumulated for this row, since
+		 the line contents alone determine its height.  */
+	      int spacing_below = extra_line_spacing - extra_line_spacing_above;
+
+	      if (extra_line_spacing > 0 && it->max_extra_line_spacing > 0)
+		{
+		  it->max_ascent = max (0, it->max_ascent - extra_line_spacing_above);
+		  it->max_descent = max (0, it->max_descent - spacing_below);
+		  if (it->glyph_row)
+		    {
+		      it->glyph_row->ascent =
+			max (0, it->glyph_row->ascent - extra_line_spacing_above);
+		      it->glyph_row->height =
+			max (0, it->glyph_row->height - extra_line_spacing);
+		      it->glyph_row->extra_line_spacing = 0;
+		    }
+		  it->max_extra_line_spacing = 0;
+		}
 	      if (it->descent > it->max_descent)
 		{
 		  it->ascent += it->descent - it->max_descent;

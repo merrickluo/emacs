@@ -8700,4 +8700,60 @@ Finally, kill the buffer and its temporary file."
                         (funcall size-with-text (+ x y))
                         (funcall size-with-text (cons x y))))))))
 
+(ert-deftest test-line-spacing-line-height-t ()
+  "Test that `line-height' t suppresses all line spacing for a line."
+  (skip-unless (display-graphic-p))
+  (let ((measure
+         (lambda (ls init)
+           (with-temp-buffer
+             (setq-local line-spacing ls)
+             (funcall init)
+             (cdr (buffer-text-pixel-size))))))
+    (let ((init (lambda ()
+                  (insert "X" (propertize "\n" 'line-height t)
+                          "X" (propertize "\n" 'line-height t)))))
+      (dolist (ls (list 4 '(2 . 2)))
+        (should (= (funcall measure nil init)
+                   (funcall measure ls init)))))
+    (skip-unless (image-type-available-p 'pbm))
+    (let* ((img (create-image
+                 "P1\n4 4\n1 0 1 0\n0 1 0 1\n1 0 1 0\n0 1 0 1\n"
+                 'pbm t))
+           (init (lambda () (insert-sliced-image img " " nil 2 1))))
+      (dolist (ls (list 4 '(2 . 2)))
+        (should (= (funcall measure nil init)
+                   (funcall measure ls init)))))))
+
+(ert-deftest test-line-spacing-cons-scrolling ()
+  "Test cons `line-spacing' behaves like an equal integer when scrolling."
+  (skip-unless (display-graphic-p))
+  (let ((win (selected-window))
+        (orig-buffer (window-buffer (selected-window)))
+        results)
+    (unwind-protect
+        (progn
+          (dolist (ls '(4 (2 . 2)))
+            (let ((buf (generate-new-buffer " *line-spacing-scroll*")))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (setq-local line-spacing ls)
+                    (dotimes (i 60) (insert (format "line %03d\n" i)))
+                    (set-window-buffer win buf)
+                    (set-window-start win (point-min))
+                    (goto-char (point-min))
+                    (forward-line 10)
+                    (let ((scroll-margin 2)
+                          (scroll-conservatively 5)
+                          (scroll-step 0))
+                      (redisplay t)
+                      (scroll-up 5)
+                      (redisplay t)
+                      (push (list ls (window-start win) (point)) results)))
+                (set-window-buffer win orig-buffer)
+                (with-current-buffer buf (set-buffer-modified-p nil))
+                (kill-buffer buf))))
+          (should (= (nth 1 (nth 0 results)) (nth 1 (nth 1 results))))
+          (should (= (nth 2 (nth 0 results)) (nth 2 (nth 1 results)))))
+      (set-window-buffer win orig-buffer))))
+
 ;;; buffer-tests.el ends here
