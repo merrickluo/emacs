@@ -1200,7 +1200,8 @@ set_frame_menubar (struct frame *f, bool deep_p)
   int previous_menu_items_used = f->menu_bar_items_used;
   Lisp_Object *previous_items;
   SAFE_NALLOCA (previous_items, 1, previous_menu_items_used);
-  if (previous_menu_items_used > 0 && VECTORP (f->menu_bar_vector))
+  if (previous_menu_items_used > 0 && VECTORP (f->menu_bar_vector)
+      && previous_menu_items_used <= ASIZE (f->menu_bar_vector))
     memcpy (previous_items, xvector_contents (f->menu_bar_vector),
 	    previous_menu_items_used * word_size);
 
@@ -1248,8 +1249,7 @@ set_frame_menubar (struct frame *f, bool deep_p)
       && cmp > 0 && f == gpui_last_menubar_frame)
     {
       discard_menu_items ();
-      SAFE_FREE ();
-      unbind_to (specpdl_count, Qnil);
+      SAFE_FREE_UNBIND_TO (specpdl_count, Qnil);
       return;
     }
 
@@ -1353,8 +1353,7 @@ set_frame_menubar (struct frame *f, bool deep_p)
     xfree (str_pool[s]);
   xfree (str_pool);
   xfree (ffi_items);
-  SAFE_FREE ();
-  unbind_to (specpdl_count, Qnil);
+  SAFE_FREE_UNBIND_TO (specpdl_count, Qnil);
 }
 
 void
