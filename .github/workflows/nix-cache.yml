@@ -35,12 +35,10 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Setup Cachix
-        if: ${{ secrets.CACHIX_AUTH_TOKEN != '' }}
         uses: cachix/cachix-action@v16
         with:
           name: ${{ vars.CACHIX_CACHE_NAME || 'emacs-gpui' }}
           authToken: '${{ secrets.CACHIX_AUTH_TOKEN }}'
-          extraPullNames: ${{ vars.CACHIX_CACHE_NAME || 'emacs-gpui' }}
 
       - name: Build Rust GPUI library (libemacs_gpui)
         run: |
