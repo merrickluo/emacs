@@ -167,7 +167,6 @@ struct gpui_output
   size_t pending_text_cap;
   bool pending_clear;
   bool pending_dirty;
-  bool pending_scene_reset;
   bool scroll_bars_dirty;
   int update_depth;
 };

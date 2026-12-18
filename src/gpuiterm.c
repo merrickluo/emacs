@@ -1686,21 +1686,8 @@ gpui_commit_frame (struct frame *f)
   if (!out->pending_dirty && !out->pending_clear && out->pending_ops_count == 0)
     return;
 
-  bool scene_reset = out->pending_scene_reset;
-  bool want_reset = false;
-  if (!out->pending_scene_reset
-      && gpui_rust_take_full_redraw_request (FRAME_GPUI_WINDOW (f)))
-    {
-      out->pending_scene_reset = true;
-      want_reset = true;
-    }
-  else if (out->pending_scene_reset)
-    (void) gpui_rust_take_full_redraw_request (FRAME_GPUI_WINDOW (f));
-
-  bool do_clear = out->pending_clear
-    || (scene_reset && out->pending_ops_count >= 64);
   gpui_rust_commit_ops (FRAME_GPUI_WINDOW (f),
-			do_clear,
+			out->pending_clear,
 			out->bg_rgb,
 			out->pending_ops,
 			out->pending_ops_count,
@@ -1710,11 +1697,6 @@ gpui_commit_frame (struct frame *f)
   out->pending_text_len = 0;
   out->pending_clear = false;
   out->pending_dirty = false;
-  if (do_clear)
-    out->pending_scene_reset = false;
-
-  if (want_reset)
-    SET_FRAME_GARBAGED (f);
 }
 
 static void
