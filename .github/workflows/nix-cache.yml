@@ -2,9 +2,8 @@ name: Nix Binary Cache
 
 on:
   push:
-    branches: [feature/gpui]
-  pull_request:
-    branches: [feature/gpui]
+    tags:
+      - '**'
   workflow_dispatch:
 
 concurrency:
