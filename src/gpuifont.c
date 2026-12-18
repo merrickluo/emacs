@@ -50,6 +50,14 @@ struct gpuifont_metric_slot
   uint8_t pad[3];
 };
 
+/* Emacs keeps encoded font codes in 16 bits, so supplementary
+   codepoints need per-font 16-bit aliases.  */
+struct gpuifont_extra_code
+{
+  uint16_t code;
+  uint32_t codepoint;
+};
+
 struct gpuifont_info
 {
   struct font font;
@@ -60,6 +68,10 @@ struct gpuifont_info
   struct font_metrics ascii_metrics[GPUIFONT_ASCII_MAX];
   struct gpuifont_char_slot char_slots[GPUIFONT_CACHE_SLOTS];
   struct gpuifont_metric_slot metric_slots[GPUIFONT_CACHE_SLOTS];
+  struct gpuifont_extra_code *extra_codes;
+  size_t extra_count;
+  size_t extra_capacity;
+  unsigned next_extra_code;
 };
 
 static Lisp_Object gpuifont_cache;
@@ -163,6 +175,58 @@ gpuifont_info_has_char (struct gpuifont_info *info, uint32_t codepoint)
   s->codepoint = codepoint;
   s->state = ok ? 2 : 1;
   return ok;
+}
+
+static uint32_t
+gpuifont_decode_char (struct gpuifont_info *info, unsigned int code)
+{
+  if (!info || info->extra_count == 0 || code > 0xFFFF)
+    return code;
+  size_t lo = 0, hi = info->extra_count;
+  while (lo < hi)
+    {
+      size_t mid = lo + (hi - lo) / 2;
+      if (info->extra_codes[mid].code > code)
+	lo = mid + 1;
+      else
+	hi = mid;
+    }
+  if (lo < info->extra_count && info->extra_codes[lo].code == code)
+    return info->extra_codes[lo].codepoint;
+  return code;
+}
+
+static unsigned int
+gpuifont_encode_extra (struct gpuifont_info *info, uint32_t codepoint)
+{
+  for (size_t i = 0; i < info->extra_count; i++)
+    if (info->extra_codes[i].codepoint == codepoint)
+      return info->extra_codes[i].code;
+
+  unsigned int code = info->next_extra_code;
+  while (code > 0 && gpuifont_info_has_char (info, code))
+    code--;
+  if (code == 0)
+    return FONT_INVALID_CODE;
+  info->next_extra_code = code - 1;
+
+  if (info->extra_count == info->extra_capacity)
+    {
+      size_t capacity = info->extra_capacity ? info->extra_capacity * 2 : 64;
+      info->extra_codes
+	= xrealloc (info->extra_codes, capacity * sizeof *info->extra_codes);
+      info->extra_capacity = capacity;
+    }
+  info->extra_codes[info->extra_count].code = (uint16_t) code;
+  info->extra_codes[info->extra_count].codepoint = codepoint;
+  info->extra_count++;
+  return code;
+}
+
+uint32_t
+gpuifont_decode_charcode (struct font *font, unsigned int code)
+{
+  return gpuifont_decode_char (gpuifont_get_info (font), code);
 }
 
 static Lisp_Object
@@ -623,6 +687,10 @@ gpuifont_open (struct frame *f, Lisp_Object font_entity, int pixel_size)
 
   info->handle = metrics.font_handle;
   info->is_monospace = metrics.is_monospace;
+  info->extra_codes = NULL;
+  info->extra_count = 0;
+  info->extra_capacity = 0;
+  info->next_extra_code = 0xFFFF;
   gpuifont_init_cache (info);
 
   font->driver = &gpuifont_driver;
@@ -680,6 +748,13 @@ gpuifont_close (struct font *font)
       gpui_rust_font_close (info->handle);
       info->handle = 0;
     }
+  if (info->extra_codes)
+    {
+      xfree (info->extra_codes);
+      info->extra_codes = NULL;
+    }
+  info->extra_count = 0;
+  info->extra_capacity = 0;
 }
 
 static int
@@ -712,9 +787,12 @@ gpuifont_encode_char (struct font *font, int c)
   struct gpuifont_info *info = gpuifont_get_info (font);
   if (!info || info->handle == 0)
     return FONT_INVALID_CODE;
-  return gpuifont_info_has_char (info, (uint32_t) c)
-    ? (unsigned int) c
-    : FONT_INVALID_CODE;
+  uint32_t codepoint = (uint32_t) c;
+  if (!gpuifont_info_has_char (info, codepoint))
+    return FONT_INVALID_CODE;
+  if (codepoint <= 0xFFFF)
+    return (unsigned int) codepoint;
+  return gpuifont_encode_extra (info, codepoint);
 }
 
 static void
@@ -739,7 +817,7 @@ gpuifont_text_extents (struct font *font, const unsigned int *code,
   bool single = nglyphs == 1 && code && info && info->handle != 0;
   if (single)
     {
-      single_cp = (uint32_t) code[0];
+      single_cp = gpuifont_decode_char (info, code[0]);
       if (single_cp < GPUIFONT_ASCII_MAX)
         {
           if (info->ascii_metric_state[single_cp])
@@ -766,7 +844,7 @@ gpuifont_text_extents (struct font *font, const unsigned int *code,
     cps = xmalloc ((size_t) nglyphs * sizeof *cps);
 
   for (int i = 0; i < nglyphs; i++)
-    cps[i] = code[i];
+    cps[i] = gpuifont_decode_char (info, code[i]);
 
   struct gpui_glyph_extents ext;
   gpui_rust_font_text_extents (handle, cps, (size_t) nglyphs, &ext);

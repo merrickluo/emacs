@@ -356,4 +356,37 @@
         (when preferred-installed
           (should-not (string-equal (downcase family) "unifont")))))))
 
+(ert-deftest gpuiterm-tests-non-bmp-glyph-codes ()
+  "Supplementary characters get 16-bit font codes and real metrics."
+  (skip-unless (eq (window-system) 'gpui))
+  ;; Each case is (FAMILY-CANDIDATES . CHAR).
+  (let ((cases '((("Noto Color Emoji" "Noto Emoji") . "😀")
+                 (("Symbols Nerd Font Mono" "Symbols Nerd Font")
+                  . "\U000F0001")
+                 (("Symbols Nerd Font Mono" "Symbols Nerd Font")
+                  . "\uF015")))
+        (checked 0))
+    (dolist (case cases)
+      (let ((entity
+             (catch 'found
+               (dolist (family (car case))
+                 (when-let ((font (find-font (font-spec :family family))))
+                   (throw 'found font))))))
+        (when entity
+          (let* ((font (open-font entity))
+                 (ch (aref (cdr case) 0))
+                 (glyphs (font-get-glyphs font 0 1 (cdr case)))
+                 (glyph (and glyphs (> (length glyphs) 0) (aref glyphs 0))))
+            (should glyph)
+            (let ((code (aref glyph 3))
+                  (width (aref glyph 4)))
+              (should (integerp code))
+              (should (<= 0 code #xFFFF))
+              (should (> code 0))
+              (when (<= ch #xFFFF)
+                (should (= code ch)))
+              (should (> width 0)))
+            (setq checked (1+ checked))))))
+    (should (> checked 0))))
+
 ;;; gpuiterm-tests.el ends here

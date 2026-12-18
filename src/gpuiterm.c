@@ -1889,7 +1889,7 @@ gpui_draw_glyphs_text (struct glyph_string *s, int from, int to,
 
   for (int i = from; i < to; i++)
     {
-      unsigned int code = s->char2b[i];
+      unsigned int code = gpuifont_decode_charcode (s->font, s->char2b[i]);
       if (code == 0 || code == '\n' || code == '\r')
 	buf[len_bytes++] = ' ';
       else

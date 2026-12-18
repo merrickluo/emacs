@@ -12,6 +12,7 @@ use swash::zeno::Format as ZenoFormat;
 pub struct SwashFace {
     pub data: Arc<Vec<u8>>,
     pub face_index: u32,
+    pub coords: Arc<[i16]>,
 }
 
 #[derive(Clone)]
@@ -244,85 +245,89 @@ impl FontRegistry {
         if let Some((bytes, face_index, db_mono)) =
             find_fontdb_face(self.ensure_fontdb(), &resolved, emacs_weight, emacs_slant)
             && let Some(font_ref) = swash::FontRef::from_index(&bytes, face_index as usize)
-            && font_ref.charmap().map('m') == 0
         {
-            let sw_metrics = font_ref.metrics(&[]).scale(size_px);
-            let ascent = sw_metrics.ascent.ceil().max(1.0) as i32;
-            let descent = sw_metrics.descent.abs().ceil().max(1.0) as i32;
-            let height = (ascent + descent).max(1);
+            let variable_coords = swash_weight_coords(&font_ref, emacs_weight);
+            if font_ref.charmap().map('m') == 0 || variable_coords.is_some() {
+                let coords = variable_coords.unwrap_or_default();
+                let sw_metrics = font_ref.metrics(&coords).scale(size_px);
+                let ascent = sw_metrics.ascent.ceil().max(1.0) as i32;
+                let descent = sw_metrics.descent.abs().ceil().max(1.0) as i32;
+                let height = (ascent + descent).max(1);
 
-            let glyph_metrics = font_ref.glyph_metrics(&[]).scale(size_px);
-            let space_gid = font_ref.charmap().map(' ');
-            let space_adv = if space_gid != 0 {
-                let adv = glyph_metrics.advance_width(space_gid);
-                if adv > 0.0 {
-                    adv
+                let glyph_metrics = font_ref.glyph_metrics(&coords).scale(size_px);
+                let space_gid = font_ref.charmap().map(' ');
+                let space_adv = if space_gid != 0 {
+                    let adv = glyph_metrics.advance_width(space_gid);
+                    if adv > 0.0 {
+                        adv
+                    } else {
+                        (size_px * 0.6).max(4.0)
+                    }
+                } else if sw_metrics.average_width > 0.0 {
+                    sw_metrics.average_width
                 } else {
                     (size_px * 0.6).max(4.0)
-                }
-            } else if sw_metrics.average_width > 0.0 {
-                sw_metrics.average_width
-            } else {
-                (size_px * 0.6).max(4.0)
-            };
+                };
 
-            let is_monospace = db_mono || sw_metrics.is_monospace;
-            let space_width = space_adv.round().max(1.0) as i32;
-            let avg_width = if sw_metrics.average_width > 0.0 {
-                sw_metrics.average_width.round().max(1.0) as i32
-            } else {
-                space_width
-            };
-            let max_width = if sw_metrics.max_width > 0.0 {
-                (sw_metrics.max_width.round() as i32).max(space_width)
-            } else {
-                space_width
-            };
-            let underline_position = if sw_metrics.underline_offset != 0.0 {
-                (sw_metrics.underline_offset.abs().round() as i32).max(1)
-            } else {
-                (descent / 2).max(1)
-            };
-            let underline_thickness = if sw_metrics.stroke_size > 0.0 {
-                (sw_metrics.stroke_size.round() as i32).max(1)
-            } else {
-                1
-            };
+                let is_monospace = db_mono || sw_metrics.is_monospace;
+                let space_width = space_adv.round().max(1.0) as i32;
+                let avg_width = if sw_metrics.average_width > 0.0 {
+                    sw_metrics.average_width.round().max(1.0) as i32
+                } else {
+                    space_width
+                };
+                let max_width = if sw_metrics.max_width > 0.0 {
+                    (sw_metrics.max_width.round() as i32).max(space_width)
+                } else {
+                    space_width
+                };
+                let underline_position = if sw_metrics.underline_offset != 0.0 {
+                    (sw_metrics.underline_offset.abs().round() as i32).max(1)
+                } else {
+                    (descent / 2).max(1)
+                };
+                let underline_thickness = if sw_metrics.stroke_size > 0.0 {
+                    (sw_metrics.stroke_size.round() as i32).max(1)
+                } else {
+                    1
+                };
 
-            let handle = self.next_handle;
-            self.next_handle = self.next_handle.wrapping_add(1).max(1);
-            let opened = OpenedFont {
-                backend: FontBackend::Swash(SwashFace {
-                    data: Arc::new(bytes),
-                    face_index,
-                }),
-                font_size: size_px,
-                ascent,
-                descent,
-                space_width,
-                is_monospace,
-                ascii_cache: [None; 128],
-                extra_cache: HashMap::new(),
-            };
-            self.fonts.insert(handle, opened);
+                let handle = self.next_handle;
+                self.next_handle = self.next_handle.wrapping_add(1).max(1);
+                let opened = OpenedFont {
+                    backend: FontBackend::Swash(SwashFace {
+                        data: Arc::new(bytes),
+                        face_index,
+                        coords,
+                    }),
+                    font_size: size_px,
+                    ascent,
+                    descent,
+                    space_width,
+                    is_monospace,
+                    ascii_cache: [None; 128],
+                    extra_cache: HashMap::new(),
+                };
+                self.fonts.insert(handle, opened);
 
-            let mut out = GpuiFontMetrics {
-                font_handle: handle,
-                ascent,
-                descent,
-                height,
-                space_width,
-                average_width: avg_width,
-                min_width: space_width,
-                max_width,
-                underline_position,
-                underline_thickness,
-                is_monospace: u8::from(is_monospace),
-                _pad: [0; 3],
-                resolved_family: [0; 128],
-            };
-            write_cstr_buf(&mut out.resolved_family, &resolved);
-            return Some(out);
+                let mut out = GpuiFontMetrics {
+                    font_handle: handle,
+                    ascent,
+                    descent,
+                    height,
+                    space_width,
+                    average_width: avg_width,
+                    min_width: space_width,
+                    max_width,
+                    underline_position,
+                    underline_thickness,
+                    is_monospace: u8::from(is_monospace),
+                    _pad: [0; 3],
+                    resolved_family: [0; 128],
+                };
+                write_cstr_buf(&mut out.resolved_family, &resolved);
+                return Some(out);
+            }
         }
 
         let mut gpui_font = gpui::font(resolved.clone());
@@ -770,7 +775,7 @@ fn compute_char_metric(
                 return None;
             }
             let adv = font_ref
-                .glyph_metrics(&[])
+                .glyph_metrics(&face.coords)
                 .scale(font.font_size)
                 .advance_width(glyph_id);
             let width = if adv <= 0.0 {
@@ -823,17 +828,20 @@ pub fn rasterize_swash_glyph(
     }
 
     let adv = font_ref
-        .glyph_metrics(&[])
+        .glyph_metrics(&face.coords)
         .scale(font_size)
         .advance_width(glyph_id);
     let advance = if adv <= 0.0 { font_size * 0.6 } else { adv };
 
     let safe_scale = scale_factor.max(1.0);
-    let mut scaler = scale_ctx
+    let mut builder = scale_ctx
         .builder(font_ref)
         .size(font_size * safe_scale)
-        .hint(true)
-        .build();
+        .hint(true);
+    if !face.coords.is_empty() {
+        builder = builder.normalized_coords(face.coords.iter().copied());
+    }
+    let mut scaler = builder.build();
 
     let rendered = SwashRender::new(&[
         SwashSource::ColorOutline(0),
@@ -879,6 +887,22 @@ pub fn rasterize_swash_glyph(
         height: ph as f32 / safe_scale,
         advance,
     })
+}
+
+fn swash_weight_coords(
+    font_ref: &swash::FontRef<'_>,
+    emacs_weight: i32,
+) -> Option<Arc<[i16]>> {
+    let wght = swash::Tag::from_be_bytes(*b"wght");
+    font_ref.variations().find_by_tag(wght)?;
+    let target = f32::from(map_emacs_weight_u16(emacs_weight));
+    Some(
+        font_ref
+            .variations()
+            .normalized_coords([(wght, target)])
+            .collect::<Vec<_>>()
+            .into(),
+    )
 }
 
 fn map_emacs_weight_u16(weight: i32) -> u16 {
@@ -2090,6 +2114,99 @@ mod tests {
             }),
             "expected a CJK family in fontconfig matches: {matches:?}"
         );
+    }
+
+    fn variable_test_font() -> Option<(Vec<u8>, u32)> {
+        for path in [
+            "/run/current-system/sw/share/X11/fonts/NotoSansCJK-VF.otf.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-VF.otf.ttc",
+        ] {
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
+            for face_index in 0..5u32 {
+                let Some(font_ref) =
+                    swash::FontRef::from_index(&data, face_index as usize)
+                else {
+                    continue;
+                };
+                let has_weight = font_ref
+                    .variations()
+                    .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+                    .is_some();
+                if has_weight && font_ref.charmap().map('香') != 0 {
+                    return Some((data, face_index));
+                }
+            }
+        }
+        None
+    }
+
+    fn swash_glyph_ink(face: &SwashFace, ch: char) -> u64 {
+        let mut scale_ctx = ScaleContext::new();
+        let glyph = rasterize_swash_glyph(&mut scale_ctx, face, ch, 32.0, 1.0, 0xffffff)
+            .expect("rasterized glyph");
+        let image = glyph.image.expect("glyph image");
+        image
+            .as_bytes(0)
+            .expect("glyph pixels")
+            .chunks_exact(4)
+            .map(|pixel| u64::from(pixel[3]))
+            .sum()
+    }
+
+    #[test]
+    fn variable_font_weight_coords_render_bold_heavier_than_regular() {
+        let Some((data, face_index)) = variable_test_font() else {
+            return;
+        };
+        let data = Arc::new(data);
+        let font_ref = swash::FontRef::from_index(&data, face_index as usize).unwrap();
+        let regular_coords = swash_weight_coords(&font_ref, 80).expect("regular wght coords");
+        let bold_coords = swash_weight_coords(&font_ref, 200).expect("bold wght coords");
+        assert_ne!(regular_coords, bold_coords);
+
+        let regular_face = SwashFace {
+            data: Arc::clone(&data),
+            face_index,
+            coords: regular_coords,
+        };
+        let bold_face = SwashFace {
+            data,
+            face_index,
+            coords: bold_coords,
+        };
+        let regular_ink = swash_glyph_ink(&regular_face, '香');
+        let bold_ink = swash_glyph_ink(&bold_face, '香');
+        assert!(regular_ink > 0);
+        assert!(
+            bold_ink > regular_ink * 5 / 4,
+            "bold ink {bold_ink} should exceed regular ink {regular_ink}"
+        );
+    }
+
+    #[test]
+    fn swash_color_bitmap_emoji_renders_pixels() {
+        let Ok(data) = std::fs::read("/run/current-system/sw/share/X11/fonts/NotoColorEmoji.ttf")
+        else {
+            return;
+        };
+        let face = SwashFace {
+            data: Arc::new(data),
+            face_index: 0,
+            coords: Arc::from([]),
+        };
+        let mut scale_ctx = ScaleContext::new();
+        let glyph = rasterize_swash_glyph(&mut scale_ctx, &face, '😀', 19.0, 1.0, 0xffffff)
+            .expect("glyph");
+        let image = glyph.image.expect("color emoji image");
+        let alpha_sum: u64 = image
+            .as_bytes(0)
+            .expect("pixels")
+            .chunks_exact(4)
+            .map(|pixel| u64::from(pixel[3]))
+            .sum();
+        assert!(alpha_sum > 0, "emoji alpha is empty");
     }
 
     #[test]
